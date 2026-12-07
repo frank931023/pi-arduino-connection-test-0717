@@ -138,21 +138,36 @@ async function loadCatalog() {
   renderBusy();
 }
 
+/** A number input + button for one move ("Move to" / "Move by") of a group. */
+function moveHtml(m) {
+  const range = 'min' in m ? ` min="${m.min}" max="${m.max}"` : '';
+  return `
+    <div class="mv">
+      <input type="number" step="1"${range} id="mv-${esc(m.prefix)}" placeholder="${esc(m.unit)}" data-enter="move-${esc(m.prefix)}">
+      <button class="cmd primary" id="move-${esc(m.prefix)}" data-action="move"
+        data-prefix="${esc(m.prefix)}" data-timeout="${m.timeout}" title="${esc(m.prefix)},&lt;value&gt;">${esc(m.label)}</button>
+    </div>`;
+}
+
+/** The value typed for a move, or null (with a message) when it is missing or out of range. */
+function moveValue(input) {
+  const v = input.value.trim();
+  if (v === '' || !Number.isFinite(Number(v))) { toast('Enter a number first', 'error'); input.focus(); return null; }
+  if (input.min !== '' && (Number(v) < Number(input.min) || Number(v) > Number(input.max))) {
+    toast(`The firmware accepts ${input.min} … ${input.max}`, 'error'); input.focus(); return null;
+  }
+  return v;
+}
+
 function renderGroups() {
   $('#groups').innerHTML = state.catalog.groups.map((g) => {
     const buttons = g.actions.map((a) => `
       <button class="cmd" data-action="cmd" data-cmd="${esc(a.cmd)}" data-timeout="${a.timeout}" title="${esc(a.cmd)}">${esc(a.label)}</button>`).join('');
-    const move = g.move ? `
-      <div class="mv">
-        <input type="number" step="any" id="mv-${esc(g.move.prefix)}" placeholder="${esc(g.move.unit)}" data-enter="move-${esc(g.move.prefix)}">
-        <button class="cmd primary" id="move-${esc(g.move.prefix)}" data-action="move"
-          data-prefix="${esc(g.move.prefix)}" data-timeout="${g.move.timeout}">${esc(g.move.label)}</button>
-      </div>` : '';
     return `
       <div class="grp">
         <div class="gh"><b>${esc(g.title)}</b><span>${esc(g.range)}</span></div>
         <div class="btns">${buttons}</div>
-        ${move}
+        ${[g.move, g.move_by].filter(Boolean).map(moveHtml).join('')}
       </div>`;
   }).join('');
 }
@@ -209,8 +224,14 @@ async function runCommand(cmd, timeout) {
     const lines = Array.isArray(raw) ? raw : (raw ? [String(raw)] : []);
     // ⚠ Firmware ends with DONE even when a move exceeds the travel limit.
     const exceeded = lines.some((l) => /exceeded max travel/i.test(l));
+    // "Max Travel = -1" before it: the axis was never calibrated
+    const uncalibrated = exceeded && lines.some((l) => /max travel\s*=\s*-\d/i.test(l));
+    // e.g. "ERROR: limit switch timeout ..." — also followed by DONE
+    const failed = lines.some((l) => /^ERROR/.test(String(l)));
     if (res.data.arduino_result === 'DONE') {
-      Object.assign(entry, exceeded ? { text: 'Out of range', cls: 'warn' } : { text: 'Done', cls: 'ok' });
+      Object.assign(entry, uncalibrated ? { text: 'Not calibrated', cls: 'warn' }
+        : exceeded ? { text: 'Out of range', cls: 'warn' }
+          : failed ? { text: 'Firmware error', cls: 'fail' } : { text: 'Done', cls: 'ok' });
     } else {
       Object.assign(entry, { text: 'Unknown command', cls: 'fail' });
     }
@@ -238,10 +259,8 @@ document.addEventListener('click', (e) => {
       runCommand(el.dataset.cmd, Number(el.dataset.timeout));
       break;
     case 'move': {
-      const input = $(`#mv-${el.dataset.prefix}`);
-      const v = input.value.trim();
-      if (v === '' || !Number.isFinite(Number(v))) { toast('Enter a number first', 'error'); input.focus(); return; }
-      runCommand(`${el.dataset.prefix},${v}`, Number(el.dataset.timeout));
+      const v = moveValue($(`#mv-${el.dataset.prefix}`));
+      if (v !== null) runCommand(`${el.dataset.prefix},${v}`, Number(el.dataset.timeout));
       break;
     }
     case 'custom': {

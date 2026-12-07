@@ -1,13 +1,13 @@
 # Raspberry Pi Arduino 控制端
 
 Raspberry Pi 側的 Flask 應用：接收來自 PC / 網頁控制端的 HTTP 指令，透過 USB 序列埠轉發給
-Arduino，控制天車（人工嘴）的三軸滑台（X/Y/Z）、旋轉與傾角機構。
+Arduino，控制一台車：Camera lift、Ceiling（前 / 後）、Dixie、HAT、Table（前 / 後）共 5 種、7 台。
 
 這個應用主要是 Arduino 的 API 端點，是網頁/PC 控制端跟實體機構之間唯一的橋樑。
 
 另外在 **`http://<Pi 的 IP>:5000/`** 有一個**本機網頁**（英文介面，風格同 PC 的 Motion Control Center），
 可以單獨檢查這一台 Pi：Arduino 連線狀態、機台名稱、最近一次心跳、序列埠設定，並直接送出所有指令
-（各軸 Calibrate／Home／Position／Move、Rotation、Tilt、LED Test、自訂指令），結果記在下方紀錄。
+（依車種：滑軌 Calibrate／Home／Position／Move to／Move by、旋轉、升降、桌面……、自訂指令），結果記在下方紀錄。
 日常操作請用 PC 控制中心——它管理所有 Pi。**同一台 Pi 同時只跑一個指令**，不論指令來自 PC、本機網頁
 還是腳本：前一個還沒結束時，後來的會立刻收到 `409`，PC 端顯示 **Busy**。
 
@@ -27,7 +27,7 @@ Raspberry Pi ── docker compose ─────────────┼─
   ├── arduino-controller (Flask, port 5000)  ← 這個 repo：API + 本機網頁
   │       │  Serial over USB (115200)       │
   │       ▼                                 │
-  │   Arduino Mega（X/Y/Z 滑台、旋轉、傾角）或 Uno（較少軸）
+  │   Arduino（這台 Pi 控制的那台車的韌體，.env 的 CART）
   └── beszel-agent（選用，回報 CPU / 記憶體 / 溫度）
 ```
 
@@ -35,7 +35,7 @@ Raspberry Pi ── docker compose ─────────────┼─
 
 ```
 app.py               Flask：API 端點 + 本機網頁路由，序列埠協定處理
-commands.py          韌體指令表（按鈕、逾時、Home all 順序，依 BOARD 分 Mega / Uno）——PC 與本機網頁都從 /api/commands 讀它
+commands.py          韌體指令表（按鈕、逾時、Home all 順序，依 CART 分 5 種車）——PC 與本機網頁都從 /api/commands 讀它
 templates/index.html 本機網頁（英文介面）
 static/style.css     樣式（PC 控制中心樣式的複本，兩邊外觀一致）
 static/app.js        本機網頁的前端邏輯
@@ -55,7 +55,7 @@ docker-compose.yml   arduino-controller + 選用的 beszel-agent
 ### 需要的硬體
 
 - Raspberry Pi（3B+ 或更新）
-- Arduino Mega 2560 或 Uno（每台 Pi 接一片，`.env` 的 `BOARD` 要填對）
+- 一台車的 Arduino（每台 Pi 接一片，`.env` 的 `CART` 要填對那台車）
 - USB 線連接 Pi 和 Arduino
 - Pi 與 PC 在同一個區域網路
 
@@ -145,7 +145,7 @@ $env:SERIAL_PORT="COM3"; $env:PI_ID="pi-test"; python app.py
 | 變數 | 說明 | 預設值 |
 |---|---|---|
 | `PI_ID` | 這台 Pi 的識別碼。多台務必各自不同，且要跟 PC 端新增裝置時填的 Device ID 一致（健康監控也用它當名稱） | `pi-001`（`.env.example` 範例為 `pi-01`） |
-| `BOARD` | 這台 Pi 接的 Arduino：`mega` 或 `uno`。決定 `/api/commands` 給哪一份指令表（網頁顯示哪些軸），見 `commands.py` 的 `BOARDS`。填其他值服務會拒絕啟動 | `mega` |
+| `CART` | 這台 Pi 控制的車：`camera-lift` / `ceiling` / `dixie` / `hat` / `table`。決定 `/api/commands` 給哪一份指令表（網頁顯示哪些按鈕），見 `commands.py` 的 `CARTS`。**必填**，沒填或填錯服務會拒絕啟動 | （無） |
 | `SERIAL_PORT` | Arduino 接在哪個序列埠 | `/dev/ttyUSB0` |
 | `BAUD_RATE` | 鮑率，必須與 Arduino 韌體 `Serial.begin()` 的數字一致 | `115200` |
 | `HOST_PORT` | 對外開放的連接埠，PC 端連這個（**僅 Docker 有效**） | `5000` |
@@ -203,7 +203,7 @@ Pi 端的 `send_command()` 是照這份協定實作的，網頁/PC 控制端不�
 - 有些指令（校正、歸位）會阻塞好幾秒到數十秒才回 `DONE`，**這是正常現象，不是逾時**。
   真機校正單趟可能超過 30 秒，呼叫這類指令時建議在 `/api/command` 帶較長的 `timeout`
   （見下方 API 說明）。
-- **超出行程不算錯誤**：例如 `SXM,2000` 若超過目前校正出的最大行程，韌體仍然以 `DONE`
+- **超出行程不算錯誤**：例如 `SXMA,2000` 若超過目前校正出的最大行程，韌體仍然以 `DONE`
   收尾，只是中間會多一行 `Exceeded Max travel.`。網頁端要判斷「這次移動有沒有真的執行」，
   必須掃描 `arduino_response` 裡的訊息行，不能只看 `arduino_result == "DONE"`。
 - **移動前必須先校正過**：沒跑過對應軸的 `C`（校正）指令，EEPROM 裡的行程上限是 −1，
@@ -212,35 +212,32 @@ Pi 端的 `send_command()` 是照這份協定實作的，網頁/PC 控制端不�
 
 ### 指令表
 
-`/api/command` 的 `command` 欄位直接對應下表（大小寫皆可，Pi 端會照樣轉發）：
+`/api/command` 的 `command` 欄位直接轉發給 Arduino。帶數值的指令寫成 `<指令>,<數值>`（例如 `SXMA,500`）。
+每種車的韌體不同（`.env` 的 `CART` 決定網頁顯示哪一組），完整清單在 `commands.py`：
+
+**所有滑軌**（HAT、Ceiling 的 X / Y / Z，Dixie、Table 的 Y）
 
 | 指令 | 說明 |
 |---|---|
-| `?` | 查詢天車名稱 |
-| `SXC` / `SYC` / `SZC` | X / Y / Z 軸校正（只需做一次，量出兩顆極限開關間的最大行程） |
-| `SXH` / `SYH` / `SZH` | X / Y / Z 軸歸位 |
-| `SXP` / `SYP` / `SZP` | 查詢 X / Y / Z 軸目前位置（單位 mm） |
-| `SXM,<mm>` / `SYM,<mm>` / `SZM,<mm>` | 移動 X / Y / Z 軸到指定位置（單位 mm） |
-| `RC` | 旋轉校正 |
-| `RH` | 旋轉歸位 |
-| `RP` | 查詢旋轉角度（−180 ~ 180 度，0 度正對房間前方） |
-| `RM,<角度>` | 旋轉到指定角度 |
-| `TP` | 查詢傾角（0 ~ 90 度） |
-| `TM,<角度>` | 傾斜到指定角度 |
+| `SXC` / `SYC` / `SZC` | 校正（已經校正過，不用再做） |
+| `SXH` / `SYH` / `SZH` | 歸位，歸位開關 = 0 |
+| `SXP` / `SYP` / `SZP` | 查詢目前位置（mm） |
+| `SXMA,<mm>` / `SYMA,<mm>` / `SZMA,<mm>` | 移動到絕對位置（mm） |
+| `SXMR,<mm>` / `SYMR,<mm>` / `SZMR,<mm>` | 相對移動（mm） |
 
-各軸行程上限：X/Y 各 1000mm，Z 300mm。
+**各車特有的**
 
-> **目前韌體已知的行為**（韌體修正後這節要跟著更新，串接時先照現況處理）：
-> - `RP` 查詢旋轉位置後會多觸發一次歸位，回應裡會多一行 `Homing rotation`。
-> - `TP` 查詢傾角後也會觸發旋轉的歸位（不是傾角的），一樣多一行 `Homing rotation`。
-> - `TM,<角度>` 目前不會真的驅動傾角機構，只會更新內部角度值（`TP` 查得到新值，但實體不會動）。
-> - 網頁端串接時不要假設 `RP`/`TP` 只會回一行數字 + `DONE`，要用「取第一行當數值，其餘忽略」的邏輯，別因為多出來的行而解析失敗。
+| 車（`CART`） | 指令 |
+|---|---|
+| Camera lift cart（`camera-lift`） | `EGP` 查詢升降高度；`ESP,<cm>` 升降到 82 ~ 182 cm（1 cm 為單位，不用歸位）；滑軌 `SXH` / `SXC` / `SXP`，`SXML` 左邊攝影機移到中間、`SXMR` 右邊攝影機移到中間（**這台的 `SXMR` 不是相對移動**），位置只有 0 或最大兩種 |
+| Ceiling cart（`ceiling`，前 / 後） | X / Y / Z 滑軌；`RH` 旋轉歸位、`RM,<度>` 旋轉（-180 ~ 180）、`RP` 查詢角度；`ERC` 讀 EEPROM 的前 / 後（`F` / `R`） |
+| Dixie cart（`dixie`） | `RT` 攝影機轉到上面、`RB` 轉到下面、`RP` 查詢（`T` / `B`）、`RH` 歸位、`RC` 校正；Y 滑軌 |
+| HAT cart（`hat`） | X / Y / Z 滑軌；`RC` / `RH` / `RP` / `RM,<度>` 旋轉（-180 ~ 180，0 度正對房間前方）；`?` 查詢機台名稱 |
+| Table cart（`table`，前 / 後） | `TO,<mm>` 打開桌面到 725 ~ 775 mm、`TF` 收起、`TH` 歸位、`TP` 查詢、`TC` 校正（量馬達要走幾步到最上面）；Y 滑軌；`ERC` 讀前 / 後 |
 
-### 模擬版 vs 真機版
-
-目前接的 Arduino 燒錄的是 **LED 模擬版**：機構還沒接上，用兩顆 LED 代替馬達，但序列埠
-協定（`DONE`/`ERR`/心跳格式）與真機完全一致，`HB,<毫秒>` 心跳間隔調整指令、`L0`~`L3`
-接線測試指令是模擬版限定，真機上線後這兩組會直接回 `ERR:`，網頁端如果沒用到可以不管。
+- Arduino 重開機（打開序列埠、斷電）後會忘記位置：滑軌、旋轉、桌面要先**歸位**才能用絕對位置移動
+- `EWC,<F|R>`（改寫 EEPROM 的前 / 後）刻意不做成按鈕，真的需要時從自訂指令送
+- `?` 每台都會送（`/api/status`、`/api/ping` 用它確認 Arduino 有回應）。只回名稱、沒有 `DONE` 的韌體也算有回應：等滿 3 秒後當成 connected，下一個指令送出前先清掉序列埠緩衝（避免遲到的 `DONE` 被當成下一個指令的結尾）；完全不回話才是 disconnected
 
 ---
 
@@ -256,21 +253,25 @@ Pi 端的 `send_command()` 是照這份協定實作的，網頁/PC 控制端不�
 沒接 Arduino 時一樣是 200——Flask 本身沒問題。
 
 ```json
-{ "status": "success", "pi_id": "pi-01", "app_version": "main@1a2b3c4", "board": "mega" }
+{ "status": "success", "pi_id": "pi-01", "app_version": "main@1a2b3c4", "cart": "hat" }
 ```
 
 ### `GET /api/commands`
 
 韌體指令表（`commands.py`），PC 控制中心與本機網頁都用它產生按鈕，**改韌體指令只要改 `commands.py`**。
 每個指令的 `timeout` 都已填好：沒特別指定的（校正、歸位、移動）就是 `COMMAND_TIMEOUT`。
-內容依 `BOARD` 而定：Mega 是完整的天車（X / Y / Z / 旋轉 / 傾斜），Uno 只有它韌體有的軸。
+內容依 `CART` 而定（5 種車各一份）。`move` 是絕對移動（PC 的「Home & park」也用它）、`move_by` 是相對移動；
+有 `min` / `max` 的是韌體文件寫的範圍，網頁會擋掉超出的值。
 
 ```json
-{ "status": "success", "pi_id": "pi-01", "board": "mega", "board_label": "Arduino Mega 2560", "default_timeout": 130,
+{ "status": "success", "pi_id": "pi-05", "cart": "hat", "cart_label": "HAT cart", "default_timeout": 130,
   "home_sequence": ["SXH", "SYH", "SZH", "RH"],
-  "groups": [ { "title": "X Axis", "range": "0 – 1000 mm",
+  "groups": [ { "title": "X Axis", "range": "mm from home",
                 "actions": [ { "cmd": "SXC", "label": "Calibrate", "timeout": 130 }, ... ],
-                "move": { "prefix": "SXM", "label": "Move", "unit": "mm", "timeout": 130 } }, ... ] }
+                "move": { "prefix": "SXMA", "label": "Move to", "unit": "mm", "timeout": 130 },
+                "move_by": { "prefix": "SXMR", "label": "Move by", "unit": "mm", "timeout": 130 } },
+              { "title": "Rotation", "range": "-180° – 180°", "actions": [ ... ],
+                "move": { "prefix": "RM", "label": "Rotate to", "unit": "°", "min": -180, "max": 180, "timeout": 130 } } ] }
 ```
 
 ### `GET /api/status`
@@ -281,10 +282,10 @@ Pi 端的 `send_command()` 是照這份協定實作的，網頁/PC 控制端不�
 
 ```json
 { "status": "success", "pi_id": "pi-01", "arduino_status": "connected", "rig_name": "Ceiling Rig Front",
-  "app_version": "main@1a2b3c4", "board": "mega", "command_timeout": 130, "max_command_timeout": 300 }
+  "app_version": "main@1a2b3c4", "cart": "hat", "command_timeout": 130, "max_command_timeout": 300 }
 ```
 
-`command_timeout` / `max_command_timeout` / `app_version` / `board` 每次都會回，PC 控制中心用它們決定逾時、顯示版本。
+`command_timeout` / `max_command_timeout` / `app_version` / `cart` 每次都會回，PC 控制中心用它們決定逾時、顯示版本。
 
 **有指令正在跑時**（不論誰送的）不會去碰序列埠，立刻回 `busy` 和正在跑的指令：
 
@@ -352,11 +353,11 @@ Arduino 有問題時多帶一個 `arduino_error`，直接告訴你是哪一種�
 
 ### `POST /api/command`
 
-直接把字串丟給 Arduino，用於上方「指令表」列出的任何指令（`SXM,500`、`RC`、`TM,45` 等）。
+直接把字串丟給 Arduino，用於上方「指令表」列出的任何指令（`SXMA,500`、`RC`、`ESP,120` 等）。
 
 ```
 Content-Type: application/json
-{ "command": "SXM,500" }
+{ "command": "SXMA,500" }
 ```
 
 可選的 `timeout` 欄位（秒，大於 0、最多 `MAX_COMMAND_TIMEOUT`）覆蓋預設的 `COMMAND_TIMEOUT`：
@@ -371,11 +372,16 @@ Content-Type: application/json
 {
   "status": "success",
   "pi_id": "pi-01",
-  "command": "SXM,500",
+  "command": "SXMA,500",
   "arduino_result": "DONE",
-  "arduino_response": ["Calling move x", "Max Travel = 10001", "moving toward: 5000", "DONE"]
+  "arduino_response": ["Calling move x", "Max Travel = 10001", "moving toward: 5000", "DONE"],
+  "arduino_session": "3fa9c2-4"
 }
 ```
+
+`arduino_session`（`/api/status`、`/api/ping` 也有）：Arduino 這次開機的識別，**每次 Arduino 重開機都會變**
+（打開序列埠會讓 Mega 重開：容器重啟、Pi 重開、USB 重插；心跳的 millis 倒退也算）。
+重開後韌體把當下位置當成 0，之前的位置全部失準。PC 控制中心比對這個值，決定移動前要不要先歸位。
 
 `arduino_result` 也可能是 `"ERR"`——代表韌體看不懂這個指令（例如打錯字），
 但**連線本身是正常的**，所以 HTTP 狀態仍是 200，不是 503。想知道指令有沒有真的
@@ -420,8 +426,8 @@ Content-Type: application/json
 它的後端是直接把 Pi 的整包 JSON 包成 `pi_response` 原樣轉發，不會因為欄位改變而直接 500。
 
 > **狀態：已對接完成。** `pc-led-controller`（現名 Motion Control Center）已經移除亮度滑桿與
-> `/api/pi/<id>/brightness`，改成一整排對應本文件「指令表」的按鈕（X/Y/Z Calibrate／Home／Position／Move、
-> Rotation、Tilt、LED Test、自訂指令），並正確處理 `arduino_response` 是陣列、`arduino_result` 分
+> `/api/pi/<id>/brightness`，改成一整排對應本文件「指令表」的按鈕（依車種從 `/api/commands` 產生，加上自訂指令），
+> 並正確處理 `arduino_response` 是陣列、`arduino_result` 分
 > `DONE`/`ERR`、超出行程時仍回 `DONE` 這些格式。按鈕與逾時從 `/api/commands` 讀取，`arduino_status: "busy"`
 > 與 `409` 顯示成 **Busy**。細節見 `../pc-led-controller/README.md`。
 
@@ -477,17 +483,17 @@ nano .env
 sudo docker compose up -d
 ```
 
-**Pi 1** 的 `.env`（接 Mega）：
+**Pi 1** 的 `.env`（Camera lift cart）：
 ```ini
 PI_ID=pi-01
-BOARD=mega
+CART=camera-lift
 SERIAL_PORT=/dev/ttyACM0
 ```
 
-**Pi 2** 的 `.env`（接 Uno）：
+**Pi 5** 的 `.env`（HAT cart）：
 ```ini
-PI_ID=pi-02
-BOARD=uno
+PI_ID=pi-05
+CART=hat
 SERIAL_PORT=/dev/ttyACM0
 ```
 
@@ -542,7 +548,7 @@ curl http://localhost:5000/api/health
 curl http://localhost:5000/api/status
 curl http://localhost:5000/api/ping
 curl -X POST http://localhost:5000/api/command \
-  -H "Content-Type: application/json" -d '{"command": "SXM,500"}'
+  -H "Content-Type: application/json" -d '{"command": "SXMA,500"}'
 
 # 從 PC（假設 Pi 是 192.168.1.100）
 curl http://192.168.1.100:5000/api/ping

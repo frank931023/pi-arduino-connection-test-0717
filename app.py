@@ -21,6 +21,7 @@ arduino_status=disconnected，接上後下一個請求自動重連（docker-comp
 """
 import os
 import re
+import secrets
 import threading
 import time
 
@@ -34,11 +35,11 @@ app = Flask(__name__)
 PORT = os.getenv('SERIAL_PORT', '/dev/ttyUSB0')
 BAUD_RATE = int(os.getenv('BAUD_RATE', '115200'))
 PI_ID = os.getenv('PI_ID', 'pi-001')  # 用於識別不同的 Raspberry Pi
-# 這台 Pi 接的 Arduino 是哪一種板子，決定 /api/commands 給哪一份指令表（見 commands.py）。
-# 設錯值直接拒絕啟動：靜靜退回預設值的話，Uno 會顯示一堆它根本沒有的軸。
-BOARD = os.getenv('BOARD', 'mega').strip().lower()
-if BOARD not in commands.BOARDS:
-    raise RuntimeError(f"BOARD={BOARD!r} is not supported; use one of: {', '.join(commands.BOARDS)}")
+# 這台 Pi 控制哪一種車（每種車的韌體指令不同），決定 /api/commands 給哪一份指令表（見 commands.py）。
+# 沒填或填錯直接拒絕啟動：靜靜退回某個預設值的話，網頁會顯示一堆這台車根本沒有的按鈕。
+CART = os.getenv('CART', '').strip().lower()
+if CART not in commands.CARTS:
+    raise RuntimeError(f"CART={CART!r} is not supported; use one of: {', '.join(commands.CARTS)}")
 APP_VERSION = os.getenv('APP_VERSION', 'dev')  # image build 時寫入（git commit），PC 端顯示用
 # 單一指令最長容許耗時。真機校正是低速模式,走完整個行程單趟可能超過 30 秒,
 # 所以預設值要比模擬版(數秒)寬鬆很多,個別請求仍可用 `timeout` 欄位覆蓋。
@@ -61,11 +62,34 @@ RECONNECT_INTERVAL = 5.0  # 秒；避免每個請求都重試而拖慢回應
 # 可能還在路上,必須在下一個指令送出前先讀掉,否則回應永遠錯位。
 _desynced = False
 
+# The last `?` probe got an answer but no DONE/ERR (firmware that only prints its name).
+# Nothing is running then, so the input buffer is cleared before the next command, in case a
+# DONE turned up after we stopped waiting (it would be taken as the end of that command).
+_flush_before_next = False
+
 # 從心跳行順便得知的最新狀態,只在指令執行期間剛好收到心跳時才會更新
 # (這裡沒有背景執行緒持續讀取,閒置時的心跳不會被消耗到)。
 _last_heartbeat = {"millis": None, "arduino_state": None, "received_at": None}
 
 _HB_RE = re.compile(r'^HB,(-?\d+),(IDLE|BUSY)$')
+
+# 每次 Arduino 重開機就換一個值。重開機之後韌體忘了每一軸在哪裡（開機時把當下位置當成 0），
+# PC 控制中心比對這個值，決定某一軸要不要先歸位才能移動到絕對位置。
+# 兩種重開機都算：
+#   - 打開序列埠（DTR 會讓 Mega 重開機）：容器重啟、Pi 重開、USB 拔插後重連
+#   - 心跳的 millis 倒退：Arduino 自己重開（例如斷電）
+# 前綴是這個程序啟動時的亂數，程序重啟後的值一定跟之前不同。
+_BOOT_ID = secrets.token_hex(3)
+_arduino_restarts = 0
+
+
+def arduino_session():
+    return f"{_BOOT_ID}-{_arduino_restarts}"
+
+
+def _arduino_restarted():
+    global _arduino_restarts
+    _arduino_restarts += 1
 
 # 正在執行的指令（不論來自 PC 或本機網頁）。同一時間只允許一個：
 #   - 第二個指令立刻回 409，而不是在序列埠鎖上排隊到逾時
@@ -106,6 +130,7 @@ def _record_heartbeat(line):
     prev = _last_heartbeat["millis"]
     if prev is not None and millis < prev:
         print(f"[{PI_ID}] 偵測到 Arduino uptime 倒退 ({prev}ms -> {millis}ms)，可能已重開機", flush=True)
+        _arduino_restarted()
     _last_heartbeat["millis"] = millis
     _last_heartbeat["arduino_state"] = m.group(2)
     _last_heartbeat["received_at"] = time.monotonic()
@@ -129,6 +154,7 @@ def _connect_serial():
         time.sleep(3)  # 開啟序列埠會觸發 DTR 重開機，等開機流程跑完
         ser.reset_input_buffer()  # 這時還沒有指令在跑，可以放心把開機雜訊(如 READY)清掉
         _desynced = False
+        _arduino_restarted()  # 開序列埠 = Arduino 剛重開機，位置全部歸零
         print(f"[{PI_ID}] Arduino Connected!", flush=True)
         return True
     except Exception as e:
@@ -167,7 +193,7 @@ def _read_until_terminal(deadline):
     return False, lines, None
 
 
-def send_command(cmd, timeout=None):
+def send_command(cmd, timeout=None, reply_is_enough=False):
     """
     送出指令給 Arduino，讀到 `DONE` / `ERR:` 收尾才算完成。
 
@@ -177,8 +203,12 @@ def send_command(cmd, timeout=None):
       ok=True  -> result 是 {"lines": [...], "terminal": "DONE"|"ERR"}。
                   terminal 是韌體自己回報的結果，不是連線狀態——
                   "ERR" 代表韌體看不懂這個指令，連線本身仍是好的，所以 ok 仍是 True。
+
+    reply_is_enough (the `?` probe only): any answer proves the Arduino is alive. If it never
+    ends with DONE/ERR, return ok with terminal None instead of a timeout + desync: no late
+    terminal is on its way, and waiting for one would block every later command.
     """
-    global ser, _desynced
+    global ser, _desynced, _flush_before_next
 
     timeout = COMMAND_TIMEOUT if timeout is None else timeout
 
@@ -194,6 +224,9 @@ def send_command(cmd, timeout=None):
                 if not resynced:
                     return False, "DESYNC_RECOVERY_TIMEOUT"
                 _desynced = False
+            if _flush_before_next:
+                ser.reset_input_buffer()
+                _flush_before_next = False
 
             # 依 Arduino 韌體要求，必須以 \n 結尾
             ser.write(f"{cmd}\n".encode('utf-8'))
@@ -208,6 +241,9 @@ def send_command(cmd, timeout=None):
             return False, f"ERROR: {e}"
 
         if not reached:
+            if reply_is_enough and lines:
+                _flush_before_next = True
+                return True, {"lines": lines, "terminal": None}
             _desynced = True
             return False, "TIMEOUT_NO_TERMINAL"
 
@@ -263,7 +299,7 @@ def busy_response(job):
 @app.route('/')
 def index():
     """單台 Pi 的本機網頁（英文介面、風格同 PC 控制中心）。日常操作請用 PC 控制中心。"""
-    return render_template('index.html', pi_id=PI_ID, board_label=commands.BOARDS[BOARD]['label'],
+    return render_template('index.html', pi_id=PI_ID, cart_label=commands.CARTS[CART]['label'],
                            serial_port=PORT, baud_rate=BAUD_RATE,
                            command_timeout=COMMAND_TIMEOUT, app_version=APP_VERSION,
                            v=ASSET_VERSION)
@@ -274,13 +310,13 @@ def index():
 @app.route('/api/health', methods=['GET'])
 def health():
     """程序存活檢查（Docker healthcheck / Ansible 用）。不碰序列埠，所以永遠很快。"""
-    return ok(app_version=APP_VERSION, board=BOARD)
+    return ok(app_version=APP_VERSION, cart=CART)
 
 
 @app.route('/api/commands', methods=['GET'])
 def command_catalog():
     """韌體指令表，PC 控制中心與本機網頁都用它產生按鈕（見 commands.py）。"""
-    return ok(**commands.catalog(BOARD, COMMAND_TIMEOUT))
+    return ok(**commands.catalog(CART, COMMAND_TIMEOUT))
 
 
 @app.route('/api/status', methods=['GET'])
@@ -299,7 +335,7 @@ def status():
     """
     body = {
         "app_version": APP_VERSION,
-        "board": BOARD,
+        "cart": CART,
         "command_timeout": COMMAND_TIMEOUT,
         "max_command_timeout": MAX_COMMAND_TIMEOUT,
     }
@@ -308,7 +344,7 @@ def status():
     if job:
         body.update(arduino_status="busy", running=job)
     else:
-        connected, result = send_command("?", timeout=PROBE_TIMEOUT)
+        connected, result = send_command("?", timeout=PROBE_TIMEOUT, reply_is_enough=True)
         if connected:
             body.update(arduino_status="connected",
                         rig_name=result["lines"][0] if result["lines"] else None)
@@ -323,6 +359,7 @@ def status():
             "arduino_state": _last_heartbeat["arduino_state"],
             "seconds_ago": round(time.monotonic() - _last_heartbeat["received_at"], 1),
         }
+    body["arduino_session"] = arduino_session()
     return ok(**body)
 
 
@@ -333,17 +370,17 @@ def ping():
     if job:
         return busy_response(job)
 
-    connected, result = send_command("?", timeout=PROBE_TIMEOUT)
+    connected, result = send_command("?", timeout=PROBE_TIMEOUT, reply_is_enough=True)
     if not connected:
         return fail(result, 503)
     return ok(rig_name=result["lines"][0] if result["lines"] else None,
-              arduino_response=result["lines"])
+              arduino_response=result["lines"], arduino_session=arduino_session())
 
 
 @app.route('/api/command', methods=['POST'])
 def command():
     """
-    接收自訂命令直接發給 Arduino，例如 {"command": "SXM,500", "timeout": 40}。
+    接收自訂命令直接發給 Arduino，例如 {"command": "SXMA,500", "timeout": 40}。
 
     韌體的完整協定(多行回應、DONE/ERR 收尾、心跳過濾)見檔案開頭註解。
     `timeout`(秒，選填，上限 MAX_COMMAND_TIMEOUT)覆蓋預設的 COMMAND_TIMEOUT。
@@ -376,7 +413,9 @@ def command():
         return fail(result, 503, command=cmd)
     return ok(command=cmd,
               arduino_result=result["terminal"],   # "DONE" 或 "ERR"(韌體看不懂這個指令)
-              arduino_response=result["lines"])    # 完整多行回應，逐行陣列
+              arduino_response=result["lines"],    # 完整多行回應，逐行陣列
+              # 這個指令執行完時 Arduino 的開機識別；跟之前不同 = 中途重開過（見 arduino_session）
+              arduino_session=arduino_session())
 
 
 # 啟動時先試連一次，讓 log 立刻顯示 Arduino 狀態（失敗也不擋 Flask 啟動）
