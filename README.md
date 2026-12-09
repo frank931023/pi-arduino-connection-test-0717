@@ -414,8 +414,8 @@ Content-Type: application/json
 { "status": "success", "pi_id": "pi-01", "now": 1765260000.5,
   "running": { "command": "RB", "seconds": 1.2 },
   "log": [
-    { "id": 8, "command": "RB", "at": 1765259999.3, "lines": ["Rotating"], "running": true,
-      "result": null, "error": null, "seconds": null },
+    { "id": 8, "command": "RB", "at": 1765259999.3, "lines": ["Rotating"], "running": true, "seconds": 1.2,
+      "result": null, "error": null },
     { "id": 7, "command": "ESP,200", "at": 1765259990.0, "running": false, "seconds": 0.1,
       "lines": ["Range must be between 82cm to 182cm", "ERROR"], "result": "ERROR", "error": null } ] }
 ```
@@ -623,7 +623,7 @@ sudo usermod -a -G dialout $USER
 ```bash
 sudo apt install -y screen
 sudo screen /dev/ttyUSB0 115200
-# 打 ? 然後按 Enter，應該看到天車名稱那一行,接著是 DONE
+# 打 ? 然後按 Enter，應該看到天車名稱那一行,接著是 OK
 # 離開：Ctrl+A 然後按 K
 ```
 
@@ -632,7 +632,7 @@ sudo screen /dev/ttyUSB0 115200
 ### 回應是 `TIMEOUT_NO_TERMINAL`
 
 序列埠開得起來、指令也送出去了，但等了 `COMMAND_TIMEOUT` 秒都沒收到
-`DONE`/`ERR`——**這是「線接好了、但軟體那端不對，或指令真的還在跑」的訊號**。通常是：
+`OK`/`ERROR`——**這是「線接好了、但軟體那端不對，或指令真的還在跑」的訊號**。通常是：
 
 - 韌體沒燒錄，或版本太舊不認得這個指令的收尾格式
 - `BAUD_RATE` 跟韌體的 `Serial.begin()` 不一致（能開埠，但收到的是亂碼）
@@ -642,7 +642,7 @@ sudo screen /dev/ttyUSB0 115200
 這兩個錯誤指向完全不同的地方，不要搞混。
 
 出現一次 `TIMEOUT_NO_TERMINAL` 之後，下一次請求會先花時間嘗試讀掉那個遲到的
-`DONE`/`ERR`（desync 恢復）；如果那次也逾時，就會回報 `DESYNC_RECOVERY_TIMEOUT`，
+`OK`/`ERROR`（desync 恢復）；如果那次也逾時，就會回報 `DESYNC_RECOVERY_TIMEOUT`，
 代表 Arduino 這段時間內完全沒有再回應過。
 
 ### PC 連不到這台 Pi
@@ -757,10 +757,10 @@ sudo systemctl restart docker
 幾個不明顯但重要的實作決定：
 
 - **序列埠有加鎖**：Flask 預設多執行緒，同時進來的請求會搶同一個序列埠。沒有鎖的話「寫入 → 讀回應」會交錯，A 請求讀到 B 的回應。天車韌體本身也是單執行緒阻塞、沒有指令佇列，同一時間本來就只能有一個指令在跑，鎖在這裡是雙重必要。
-- **讀到 `DONE`/`ERR` 才算完成，不是讀一行就好**：天車韌體回應是多行的，且中途會安靜好幾秒（校正動作阻塞），用「讀一行」或「多久沒回應」都會在指令做完之前提早結束。
+- **讀到 `OK`/`ERROR` 才算完成，不是讀一行就好**：天車韌體回應是多行的，且中途會安靜好幾秒（校正動作阻塞），用「讀一行」或「多久沒回應」都會在指令做完之前提早結束。
 - **心跳行 `HB,...` 會被濾掉**：韌體隨時可能插入心跳，必須先過濾掉才能正確判斷回應內容跟結尾訊號。
-- **逾時後標記 desync，下一指令前先重新對齊**：逾時通常不代表 Arduino 死了，只是還在做，稍後才吐出 `DONE`。那行遲到的 `DONE` 如果留在緩衝區，會被下一個指令誤認成自己的回應，之後每個回應都會錯位。
-- **`ERR` 不等於連線失敗**：韌體看不懂指令會回 `ERR: <原指令>`，但連線本身正常，所以 HTTP 狀態仍是 200（用 `arduino_result` 欄位分辨），503 只保留給真正的連線問題。
+- **逾時後標記 desync，下一指令前先重新對齊**：逾時通常不代表 Arduino 死了，只是還在做，稍後才吐出 `OK`。那行遲到的 `OK` 如果留在緩衝區，會被下一個指令誤認成自己的回應，之後每個回應都會錯位。
+- **`ERROR` 不等於連線失敗**：韌體拒絕指令（打錯字、超出範圍）會回原因加 `ERROR`，但連線本身正常，所以 HTTP 狀態仍是 200（用 `arduino_result` 欄位分辨），503 只保留給真正的連線問題。
 - **斷線回 503 而非 200**：理由見上方「狀態碼一覽」。
 - **序列埠會自動重連**：連線失敗不會讓 Flask 掛掉，之後每 5 秒最多重試一次（避免每個請求都卡在重連上）。
 - **同一時間只跑一個指令，第二個立刻 409**：序列埠鎖只保證不交錯；沒有這層的話，第二個指令會排隊等前一個
