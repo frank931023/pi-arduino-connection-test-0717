@@ -205,6 +205,15 @@ function tickElapsed() {
   });
 }
 
+/** OK -> Done; ERROR -> why, as far as the answer tells (same labels as the PC control center). */
+function resultLabel(result, lines) {
+  if (result === 'OK') return { text: 'Done', cls: 'ok' };
+  const text = lines.join(' ');
+  if (/max travel\s*=\s*-\d/i.test(text)) return { text: 'Not calibrated', cls: 'warn' };
+  if (/range must be|exceeded max travel/i.test(text)) return { text: 'Out of range', cls: 'warn' };
+  return { text: 'Error', cls: 'fail' };
+}
+
 async function runCommand(cmd, timeout) {
   if (state.running || state.remote) return;
   if (/[\r\n]/.test(cmd)) { toast('Command must be one line', 'error'); return; }
@@ -215,26 +224,14 @@ async function runCommand(cmd, timeout) {
   renderHistory();
   renderBusy();
 
-  // The Pi waits up to `timeout` for DONE/ERR; give the HTTP request a little longer.
+  // The Pi waits up to `timeout` for OK / ERROR; give the HTTP request a little longer.
   const res = await api('POST', '/api/command', { command: cmd, timeout }, (timeout + 10) * 1000);
 
   state.running = null;
   if (res.ok) {
     const raw = res.data.arduino_response;
     const lines = Array.isArray(raw) ? raw : (raw ? [String(raw)] : []);
-    // ⚠ Firmware ends with DONE even when a move exceeds the travel limit.
-    const exceeded = lines.some((l) => /exceeded max travel/i.test(l));
-    // "Max Travel = -1" before it: the axis was never calibrated
-    const uncalibrated = exceeded && lines.some((l) => /max travel\s*=\s*-\d/i.test(l));
-    // e.g. "ERROR: limit switch timeout ..." — also followed by DONE
-    const failed = lines.some((l) => /^ERROR/.test(String(l)));
-    if (res.data.arduino_result === 'DONE') {
-      Object.assign(entry, uncalibrated ? { text: 'Not calibrated', cls: 'warn' }
-        : exceeded ? { text: 'Out of range', cls: 'warn' }
-          : failed ? { text: 'Firmware error', cls: 'fail' } : { text: 'Done', cls: 'ok' });
-    } else {
-      Object.assign(entry, { text: 'Unknown command', cls: 'fail' });
-    }
+    Object.assign(entry, resultLabel(res.data.arduino_result, lines));
     entry.lines = lines;
     showStatus('online', {});
   } else {

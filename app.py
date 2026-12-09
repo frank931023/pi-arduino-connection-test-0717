@@ -4,13 +4,16 @@ Raspberry Pi 端 - 接收 PC 指令並控制 Arduino
 主要作為 Arduino 控制端點：等待來自 PC 控制中心的 API 請求，再把指令轉發給 Arduino。
 另外在 / 提供一個本機網頁（templates/index.html），方便單獨檢查或操作這一台 Pi。
 
-Arduino 韌體協定(天車/人工嘴控制韌體):
-  - 每個指令的回應是多行純文字,一定以 `DONE` 或 `ERR: <原指令>` 收尾,
+Arduino 韌體協定:
+  - 每個指令的回應是多行純文字,最後一行是結果:`OK` = 完成,`ERROR` = 失敗或有問題。
     中間可能安靜好幾秒(校正動作是阻塞的),不能用「多久沒回應」判斷指令結束。
+  - 例外:升降機(ESP)收到 82–182 cm 以外的值時回 `Range must be between 82cm to 182cm`,
+    這一行本身就代表失敗(後面若還有 `ERROR` / `OK` 也一併讀掉,見 REJECTIONS)。
+  - 舊版天車韌體用 `DONE` / `ERR: <原指令>` 收尾,一樣認得(分別當成 OK / ERROR)。
   - 韌體會不定期主動插入心跳行 `HB,<millis>,<IDLE|BUSY>`,任何時候都可能出現
     (包含指令回應正中間),必須濾掉,不算進回應內容也不能當結尾訊號。
-  - 指令逾時後,遲到的 DONE/ERR 可能還在路上,下一個指令送出前必須先讀到那個
-    結尾訊號出現,否則後面每個回應都會錯開一格。
+  - 指令逾時後,遲到的結果行可能還在路上,下一個指令送出前必須先讀到它,
+    否則後面每個回應都會錯開一格。
 
 沒接 Arduino 也能啟動：序列埠開不起來時 Flask 照常服務，/api/status 回報
 arduino_status=disconnected，接上後下一個請求自動重連（docker-compose 掛的是整個 /dev，
@@ -19,6 +22,7 @@ arduino_status=disconnected，接上後下一個請求自動重連（docker-comp
 ⚠ 狀態都在這個程序的記憶體裡（序列埠握把、指令鎖），只能跑單一程序：
   gunicorn 必須是 1 個 worker（用 --threads 增加並行），見 Dockerfile。
 """
+import collections
 import os
 import re
 import secrets
@@ -49,6 +53,9 @@ MAX_COMMAND_TIMEOUT = float(os.getenv('MAX_COMMAND_TIMEOUT', '300'))
 # /api/status 與 /api/ping 送 `?` 的等待上限。要短：等待期間序列埠被佔住，指令得排隊。
 PROBE_TIMEOUT = 3.0
 MAX_COMMAND_LENGTH = 64
+# 指令紀錄（GET /api/log）保留最近幾筆。PC 控制中心的指令區就是讀這裡，
+# 所以不論從哪裡送（PC、本機網頁、ACQUA），重新整理後都還看得到。
+LOG_SIZE = 50
 # 附在靜態檔網址後面：更新後瀏覽器一定拿新的 JS/CSS，不會用舊快取呼叫改過的 API
 ASSET_VERSION = str(int(time.time()))
 
@@ -58,13 +65,20 @@ _serial_lock = threading.Lock()
 _last_connect_attempt = 0.0
 RECONNECT_INTERVAL = 5.0  # 秒；避免每個請求都重試而拖慢回應
 
-# 上一個指令逾時、沒讀到 DONE/ERR 就是 desync 狀態:那個遲到的結尾訊號
+# 一行回應若是這些之一,指令就結束了:值是回報給 PC 的結果(arduino_result)。
+TERMINALS = {'OK': 'OK', 'ERROR': 'ERROR', 'DONE': 'OK'}   # DONE: 舊版天車韌體
+# 也當成結束的行(開頭比對):韌體直接拒絕,不一定再補一行 ERROR。
+REJECTIONS = ('Range must be between', 'ERR:')              # ERR: <指令>: 舊版天車韌體
+# 拒絕訊息之後最多再等這麼久,把可能跟著來的 ERROR / OK 一併讀掉,免得留給下一個指令。
+REJECTION_GRACE = 0.5
+
+# 上一個指令逾時、沒讀到結果行就是 desync 狀態:那個遲到的結果行
 # 可能還在路上,必須在下一個指令送出前先讀掉,否則回應永遠錯位。
 _desynced = False
 
-# The last `?` probe got an answer but no DONE/ERR (firmware that only prints its name).
-# Nothing is running then, so the input buffer is cleared before the next command, in case a
-# DONE turned up after we stopped waiting (it would be taken as the end of that command).
+# The last `?` probe got an answer but no result line (firmware that only prints its name).
+# Nothing is running then, so the input buffer is cleared before the next command, in case an
+# OK turned up after we stopped waiting (it would be taken as the end of that command).
 _flush_before_next = False
 
 # 從心跳行順便得知的最新狀態,只在指令執行期間剛好收到心跳時才會更新
@@ -111,6 +125,42 @@ def _end_job():
     global _job
     with _job_lock:
         _job = None
+
+
+_log_lock = threading.Lock()
+_log = collections.deque(maxlen=LOG_SIZE)   # newest last
+_log_seq = 0
+
+
+def _log_begin(cmd):
+    """A new entry for a command that is about to be sent; its "lines" fill while it runs."""
+    global _log_seq
+    with _log_lock:
+        _log_seq += 1
+        entry = {"id": _log_seq, "command": cmd, "at": time.time(), "started": time.monotonic(),
+                 "lines": [], "result": None, "error": None, "seconds": None}
+        _log.append(entry)
+        return entry
+
+
+def _log_end(entry, connected, result):
+    with _log_lock:
+        entry["seconds"] = round(time.monotonic() - entry["started"], 1)
+        if connected:
+            entry["result"] = result["terminal"]
+        else:
+            entry["error"] = result
+
+
+def command_log():
+    """Newest first, as GET /api/log returns it (a running command has seconds None)."""
+    with _log_lock:
+        return [{"id": e["id"], "command": e["command"], "at": e["at"], "lines": list(e["lines"]),
+                 "result": e["result"], "error": e["error"],
+                 "seconds": e["seconds"] if e["seconds"] is not None
+                 else round(time.monotonic() - e["started"], 1),
+                 "running": e["seconds"] is None}
+                for e in reversed(_log)]
 
 
 def current_job():
@@ -169,14 +219,24 @@ def open_serial():
         return _connect_serial()
 
 
-def _read_until_terminal(deadline):
-    """
-    持續讀行直到出現 `DONE` 或 `ERR:` 開頭的結尾行，或超過 deadline。
-    心跳行(HB,...)會被濾掉，不算進回傳的 lines，也不能當結尾訊號。
+def _result_of(line):
+    """'OK' / 'ERROR' when this line ends a command, else None."""
+    if line in TERMINALS:
+        return TERMINALS[line]
+    if line.startswith(REJECTIONS):
+        return 'ERROR'
+    return None
 
-    呼叫端必須持有 _serial_lock。回傳 (reached_terminal, lines, terminal)。
+
+def _read_until_terminal(deadline, lines=None):
     """
-    lines = []
+    持續讀行直到出現結果行(OK / ERROR / 拒絕訊息,見 TERMINALS、REJECTIONS),或超過 deadline。
+    心跳行(HB,...)會被濾掉，不算進回傳的 lines，也不能當結尾訊號。
+    lines: 讀到的行即時加進這個 list(指令紀錄用它顯示跑到一半的回應)。
+
+    呼叫端必須持有 _serial_lock。回傳 (reached_terminal, lines, result)。
+    """
+    lines = [] if lines is None else lines
     while time.monotonic() < deadline:
         raw = ser.readline()  # ser.timeout 很短(1 秒)，讀不到東西就回來讓外層檢查 deadline
         if not raw:
@@ -188,25 +248,42 @@ def _read_until_terminal(deadline):
             _record_heartbeat(line)
             continue
         lines.append(line)
-        if line == 'DONE' or line.startswith('ERR:'):
-            return True, lines, ('DONE' if line == 'DONE' else 'ERR')
+        result = _result_of(line)
+        if result is None:
+            continue
+        if line not in TERMINALS:
+            _read_trailing_result(lines)
+        return True, lines, result
     return False, lines, None
 
 
-def send_command(cmd, timeout=None, reply_is_enough=False):
+def _read_trailing_result(lines):
+    """After a rejection message: take an OK / ERROR that follows right away, if any."""
+    saved, ser.timeout = ser.timeout, REJECTION_GRACE
+    try:
+        raw = ser.readline()
+    finally:
+        ser.timeout = saved
+    line = raw.decode('utf-8', errors='replace').strip() if raw else ''
+    if line in TERMINALS:
+        lines.append(line)
+
+
+def send_command(cmd, timeout=None, reply_is_enough=False, lines=None):
     """
-    送出指令給 Arduino，讀到 `DONE` / `ERR:` 收尾才算完成。
+    送出指令給 Arduino，讀到結果行(`OK` / `ERROR` / 拒絕訊息)才算完成。
 
     回傳 (ok, result)：
       ok=False -> result 是錯誤原因字串，呼叫端應回 503
                   (PC 端只看 HTTP status 判斷 Pi/Arduino 是否可用)。
-      ok=True  -> result 是 {"lines": [...], "terminal": "DONE"|"ERR"}。
+      ok=True  -> result 是 {"lines": [...], "terminal": "OK"|"ERROR"}。
                   terminal 是韌體自己回報的結果，不是連線狀態——
-                  "ERR" 代表韌體看不懂這個指令，連線本身仍是好的，所以 ok 仍是 True。
+                  "ERROR" 代表指令沒做成，連線本身仍是好的，所以 ok 仍是 True。
 
     reply_is_enough (the `?` probe only): any answer proves the Arduino is alive. If it never
-    ends with DONE/ERR, return ok with terminal None instead of a timeout + desync: no late
-    terminal is on its way, and waiting for one would block every later command.
+    ends with a result line, return ok with terminal None instead of a timeout + desync: no late
+    result is on its way, and waiting for one would block every later command.
+    lines: filled as the answer arrives (see _read_until_terminal).
     """
     global ser, _desynced, _flush_before_next
 
@@ -218,7 +295,7 @@ def send_command(cmd, timeout=None, reply_is_enough=False):
 
         try:
             if _desynced:
-                # 上一個指令逾時了，它的 DONE/ERR 可能還在路上。
+                # 上一個指令逾時了，它的結果行可能還在路上。
                 # 送新指令前要先讀到那個遲到的結尾訊號，下面讀到的才會是這次指令的回應。
                 resynced, _, _ = _read_until_terminal(time.monotonic() + timeout)
                 if not resynced:
@@ -230,7 +307,7 @@ def send_command(cmd, timeout=None, reply_is_enough=False):
 
             # 依 Arduino 韌體要求，必須以 \n 結尾
             ser.write(f"{cmd}\n".encode('utf-8'))
-            reached, lines, terminal = _read_until_terminal(time.monotonic() + timeout)
+            reached, lines, terminal = _read_until_terminal(time.monotonic() + timeout, lines)
         except Exception as e:
             # USB 被拔掉之類的情況：關掉握把，下次請求才會重新連線
             try:
@@ -280,6 +357,11 @@ def parse_timeout(data):
     if not 0 < timeout <= MAX_COMMAND_TIMEOUT:
         return None, f"Timeout must be more than 0 and at most {MAX_COMMAND_TIMEOUT:g} seconds"
     return timeout, None
+
+
+def rig_name(lines):
+    """The `?` answer: the first line that is not the result line."""
+    return next((line for line in lines if _result_of(line) is None), None)
 
 
 def ok(**data):
@@ -346,8 +428,7 @@ def status():
     else:
         connected, result = send_command("?", timeout=PROBE_TIMEOUT, reply_is_enough=True)
         if connected:
-            body.update(arduino_status="connected",
-                        rig_name=result["lines"][0] if result["lines"] else None)
+            body.update(arduino_status="connected", rig_name=rig_name(result["lines"]))
         else:
             # 方便直接看出是沒接、還是沒回話
             body.update(arduino_status="disconnected", arduino_error=result)
@@ -373,8 +454,20 @@ def ping():
     connected, result = send_command("?", timeout=PROBE_TIMEOUT, reply_is_enough=True)
     if not connected:
         return fail(result, 503)
-    return ok(rig_name=result["lines"][0] if result["lines"] else None,
+    return ok(rig_name=rig_name(result["lines"]),
               arduino_response=result["lines"], arduino_session=arduino_session())
+
+
+@app.route('/api/log', methods=['GET'])
+def log():
+    """
+    The last LOG_SIZE commands (POST /api/command, from anywhere), newest first, each with the
+    Arduino's answer so far: {"id", "command", "at" (epoch s), "lines", "result" ("OK" | "ERROR" |
+    None), "error" (why nothing came back, e.g. TIMEOUT_NO_TERMINAL), "seconds", "running"}.
+    "now" is this Pi's clock, so a client can tell an entry's age even if its own clock differs.
+    The status probes (`?` every few seconds) are not in it.
+    """
+    return ok(log=command_log(), running=current_job(), now=time.time())
 
 
 @app.route('/api/command', methods=['POST'])
@@ -382,7 +475,8 @@ def command():
     """
     接收自訂命令直接發給 Arduino，例如 {"command": "SXMA,500", "timeout": 40}。
 
-    韌體的完整協定(多行回應、DONE/ERR 收尾、心跳過濾)見檔案開頭註解。
+    韌體的完整協定(多行回應、OK / ERROR 收尾、心跳過濾)見檔案開頭註解。
+    每個指令都記進指令紀錄(GET /api/log)。
     `timeout`(秒，選填，上限 MAX_COMMAND_TIMEOUT)覆蓋預設的 COMMAND_TIMEOUT。
     同一時間只跑一個指令，前一個還沒結束時回 409。
     """
@@ -395,7 +489,7 @@ def command():
         return fail("Missing command", 400)
     if len(cmd) > MAX_COMMAND_LENGTH or any(c in cmd for c in '\r\n'):
         # 指令後面會補 \n 原樣寫進 Serial：夾帶換行等於一次送兩個指令，
-        # 這裡卻只等一個 DONE，之後的回應就全部錯位。
+        # 這裡卻只等一個 OK，之後的回應就全部錯位。
         return fail(f"Command must be one line, at most {MAX_COMMAND_LENGTH} characters", 400)
 
     timeout, error = parse_timeout(data)
@@ -404,15 +498,18 @@ def command():
 
     if not _begin_job(cmd):
         return busy_response(current_job())
+    entry = _log_begin(cmd)
+    connected, result = False, "ERROR: the command did not finish"
     try:
-        connected, result = send_command(cmd, timeout=timeout)
+        connected, result = send_command(cmd, timeout=timeout, lines=entry["lines"])
     finally:
         _end_job()
+        _log_end(entry, connected, result)
 
     if not connected:
         return fail(result, 503, command=cmd)
     return ok(command=cmd,
-              arduino_result=result["terminal"],   # "DONE" 或 "ERR"(韌體看不懂這個指令)
+              arduino_result=result["terminal"],   # "OK" 或 "ERROR"(沒做成，原因在 arduino_response)
               arduino_response=result["lines"],    # 完整多行回應，逐行陣列
               # 這個指令執行完時 Arduino 的開機識別；跟之前不同 = 中途重開過（見 arduino_session）
               arduino_session=arduino_session())

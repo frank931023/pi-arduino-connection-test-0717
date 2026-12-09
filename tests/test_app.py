@@ -19,9 +19,10 @@ import commands                                # noqa: E402
 class FakeSerial:
     """
     Minimal pyserial stand-in. `script` maps a command to the lines the firmware answers.
-    Lines in `pending` are returned before anything else (e.g. a late DONE).
+    Lines in `pending` are returned before anything else (e.g. a late OK).
     """
     is_open = True
+    timeout = 1
 
     def __init__(self, script=None, pending=None, release=None):
         self.script = script or {}
@@ -32,7 +33,7 @@ class FakeSerial:
     def write(self, data):
         cmd = data.decode().rstrip('\n')
         self.written.append(cmd)
-        self.buffer.extend(self.script.get(cmd, [f'ERR: {cmd}']))
+        self.buffer.extend(self.script.get(cmd, ['ERROR']))
 
     def readline(self):
         if self.release is not None:
@@ -63,30 +64,50 @@ def use_serial(monkeypatch, fake):
 # ----- protocol -----
 
 def test_command_filters_heartbeats(client, monkeypatch):
-    use_serial(monkeypatch, FakeSerial({'SXMA,500': ['Calling move x', 'HB,1200,BUSY', 'moving', 'DONE']}))
+    use_serial(monkeypatch, FakeSerial({'SXMA,500': ['Calling move x', 'HB,1200,BUSY', 'moving', 'OK']}))
     body = client.post('/api/command', json={'command': 'SXMA,500'}).get_json()
-    assert body['arduino_result'] == 'DONE'
-    assert body['arduino_response'] == ['Calling move x', 'moving', 'DONE']
+    assert body['arduino_result'] == 'OK'
+    assert body['arduino_response'] == ['Calling move x', 'moving', 'OK']
     assert pi._last_heartbeat['arduino_state'] == 'BUSY'
 
 
-def test_firmware_err_is_still_a_success(client, monkeypatch):
+def test_firmware_error_is_still_a_success(client, monkeypatch):
+    """ERROR = the command was not done; the link itself is fine, so 200 (not 503)."""
     use_serial(monkeypatch, FakeSerial())
     resp = client.post('/api/command', json={'command': 'NOPE'})
     assert resp.status_code == 200
-    assert resp.get_json()['arduino_result'] == 'ERR'
+    assert resp.get_json()['arduino_result'] == 'ERROR'
+    assert resp.get_json()['arduino_response'] == ['ERROR']
 
 
-def test_timeout_marks_desync_and_next_command_skips_the_late_done(client, monkeypatch):
-    fake = use_serial(monkeypatch, FakeSerial({'SXC': [], 'SXP': ['Position = 5', 'DONE']}))
+@pytest.mark.parametrize('answer', [['Range must be between 82cm to 182cm'],
+                                    ['Range must be between 82cm to 182cm', 'ERROR']])
+def test_elevator_range_message_ends_the_command(client, monkeypatch, answer):
+    """The elevator refuses 82 – 182 cm with one line; an ERROR right after is read with it."""
+    monkeypatch.setattr(pi, 'REJECTION_GRACE', 0.01)
+    fake = use_serial(monkeypatch, FakeSerial({'ESP,200': answer, 'EGP': ['120', 'OK']}))
+    body = client.post('/api/command', json={'command': 'ESP,200'}).get_json()
+    assert (body['arduino_result'], body['arduino_response']) == ('ERROR', answer)
+    assert fake.buffer == []                                     # nothing left for the next command
+    assert client.post('/api/command', json={'command': 'EGP'}).get_json()['arduino_response'] == ['120', 'OK']
+
+
+@pytest.mark.parametrize('answer, result', [(['moved', 'DONE'], 'OK'), (['ERR: NOPE'], 'ERROR')])
+def test_older_firmware_endings_still_work(client, monkeypatch, answer, result):
+    use_serial(monkeypatch, FakeSerial({'NOPE': answer}))
+    assert client.post('/api/command', json={'command': 'NOPE'}).get_json()['arduino_result'] == result
+
+
+def test_timeout_marks_desync_and_next_command_skips_the_late_ok(client, monkeypatch):
+    fake = use_serial(monkeypatch, FakeSerial({'SXC': [], 'SXP': ['Position = 5', 'OK']}))
     resp = client.post('/api/command', json={'command': 'SXC', 'timeout': 0.05})
     assert resp.status_code == 503
     assert resp.get_json()['error'] == 'TIMEOUT_NO_TERMINAL'
     assert pi._desynced
 
-    fake.buffer.append('DONE')      # the late terminal of SXC finally arrives
+    fake.buffer.append('OK')        # the late result of SXC finally arrives
     body = client.post('/api/command', json={'command': 'SXP'}).get_json()
-    assert body['arduino_response'] == ['Position = 5', 'DONE']
+    assert body['arduino_response'] == ['Position = 5', 'OK']
     assert not pi._desynced
 
 
@@ -122,11 +143,72 @@ def test_missing_body(client):
     assert client.post('/api/command', data='not json', content_type='text/plain').status_code == 400
 
 
+# ----- command log (GET /api/log) -----
+
+@pytest.fixture
+def empty_log(monkeypatch):
+    monkeypatch.setattr(pi, '_log', pi.collections.deque(maxlen=pi.LOG_SIZE))
+
+
+def test_log_keeps_every_command_with_its_answer_newest_first(client, monkeypatch, empty_log):
+    use_serial(monkeypatch, FakeSerial({'?': ['HAT rig', 'OK'], 'SXH': ['home x', 'OK']}))
+    client.post('/api/command', json={'command': 'SXH'})
+    client.post('/api/command', json={'command': 'NOPE'})
+    client.get('/api/status')                                    # probes are not logged
+    log = client.get('/api/log').get_json()['log']
+    assert [(e['command'], e['result'], e['lines']) for e in log] == [
+        ('NOPE', 'ERROR', ['ERROR']), ('SXH', 'OK', ['home x', 'OK'])]
+    assert log[0]['id'] > log[1]['id'] and not log[0]['running'] and log[0]['seconds'] >= 0
+
+
+def test_log_shows_a_running_command_and_its_lines_so_far(client, monkeypatch, empty_log):
+    release = threading.Event()
+
+    class Slow(FakeSerial):
+        def readline(self):
+            if self.buffer == ['OK']:
+                release.wait(5)                                  # hold the result back
+            return super().readline()
+
+    use_serial(monkeypatch, Slow({'SXC': ['calibrating', 'OK']}))
+    worker = threading.Thread(target=lambda: pi.app.test_client().post('/api/command', json={'command': 'SXC'}))
+    worker.start()
+    try:
+        for _ in range(200):
+            log = client.get('/api/log').get_json()
+            if log['log'] and log['log'][0]['lines']:
+                break
+            threading.Event().wait(0.01)
+        entry = log['log'][0]
+        assert entry['running'] and entry['result'] is None and entry['lines'] == ['calibrating']
+        assert log['running']['command'] == 'SXC'
+    finally:
+        release.set()
+        worker.join(5)
+    entry = client.get('/api/log').get_json()['log'][0]
+    assert (entry['running'], entry['result'], entry['lines']) == (False, 'OK', ['calibrating', 'OK'])
+
+
+def test_log_records_why_nothing_came_back(client, monkeypatch, empty_log):
+    use_serial(monkeypatch, FakeSerial({'SXC': ['moving']}))
+    client.post('/api/command', json={'command': 'SXC', 'timeout': 0.05})
+    entry = client.get('/api/log').get_json()['log'][0]
+    assert (entry['result'], entry['error'], entry['lines']) == (None, 'TIMEOUT_NO_TERMINAL', ['moving'])
+
+
+def test_log_keeps_the_last_entries_only(client, monkeypatch, empty_log):
+    monkeypatch.setattr(pi, '_log', pi.collections.deque(maxlen=3))
+    use_serial(monkeypatch, FakeSerial({f'C{i}': ['OK'] for i in range(5)}))
+    for i in range(5):
+        client.post('/api/command', json={'command': f'C{i}'})
+    assert [e['command'] for e in client.get('/api/log').get_json()['log']] == ['C4', 'C3', 'C2']
+
+
 # ----- one command at a time -----
 
 def test_busy_while_a_command_runs(client, monkeypatch):
     release = threading.Event()
-    use_serial(monkeypatch, FakeSerial({'SXC': ['DONE']}, release=release))
+    use_serial(monkeypatch, FakeSerial({'SXC': ['OK']}, release=release))
     worker = threading.Thread(target=lambda: pi.app.test_client().post('/api/command', json={'command': 'SXC'}))
     worker.start()
     try:
@@ -152,7 +234,7 @@ def test_busy_while_a_command_runs(client, monkeypatch):
 # ----- discovery -----
 
 def test_status_reports_timeouts_and_version(client, monkeypatch):
-    use_serial(monkeypatch, FakeSerial({'?': ['Ceiling Rig Front', 'DONE']}))
+    use_serial(monkeypatch, FakeSerial({'?': ['Ceiling Rig Front', 'OK']}))
     body = client.get('/api/status').get_json()
     assert body['arduino_status'] == 'connected'
     assert body['rig_name'] == 'Ceiling Rig Front'
@@ -162,17 +244,17 @@ def test_status_reports_timeouts_and_version(client, monkeypatch):
     assert body['cart'] == pi.CART
 
 
-def test_probe_answered_without_done_counts_as_connected(client, monkeypatch):
-    # Firmware that answers `?` with its name only: alive, and no late DONE is on its way,
+def test_probe_answered_without_ok_counts_as_connected(client, monkeypatch):
+    # Firmware that answers `?` with its name only: alive, and no late OK is on its way,
     # so it must not leave the Pi waiting for one (desync) before every later command.
     monkeypatch.setattr(pi, 'PROBE_TIMEOUT', 0.05)
-    fake = use_serial(monkeypatch, FakeSerial({'?': ['Camera Lift Rig'], 'SXP': ['Position = 5', 'DONE']}))
+    fake = use_serial(monkeypatch, FakeSerial({'?': ['Camera Lift Rig'], 'SXP': ['Position = 5', 'OK']}))
     body = client.get('/api/status').get_json()
     assert body['arduino_status'] == 'connected' and body['rig_name'] == 'Camera Lift Rig'
     assert not pi._desynced
-    fake.buffer.append('DONE')       # a DONE after all, but too late: must not end the next command
+    fake.buffer.append('OK')        # an OK after all, but too late: must not end the next command
     body = client.post('/api/command', json={'command': 'SXP'}).get_json()
-    assert body['arduino_response'] == ['Position = 5', 'DONE']
+    assert body['arduino_response'] == ['Position = 5', 'OK']
     assert client.get('/api/ping').get_json()['rig_name'] == 'Camera Lift Rig'
 
 
@@ -184,8 +266,8 @@ def test_silent_probe_is_disconnected(client, monkeypatch):
     assert body['arduino_error'] == 'TIMEOUT_NO_TERMINAL'
 
 
-def test_a_normal_command_without_done_still_times_out(client, monkeypatch):
-    # Only the probe may end without DONE: a move that never answers DONE is a real timeout
+def test_a_normal_command_without_ok_still_times_out(client, monkeypatch):
+    # Only the probe may end without a result line: a move that never answers OK is a real timeout
     use_serial(monkeypatch, FakeSerial({'SXMA,5': ['moving']}))
     resp = client.post('/api/command', json={'command': 'SXMA,5', 'timeout': 0.05})
     assert resp.status_code == 503 and resp.get_json()['error'] == 'TIMEOUT_NO_TERMINAL'
@@ -224,14 +306,14 @@ def test_unknown_or_missing_cart_refuses_to_start():
 # ----- Arduino restart detection (arduino_session) -----
 
 def test_command_reports_the_arduino_session(client, monkeypatch):
-    use_serial(monkeypatch, FakeSerial({'SXH': ['home x', 'DONE']}))
+    use_serial(monkeypatch, FakeSerial({'SXH': ['home x', 'OK']}))
     body = client.post('/api/command', json={'command': 'SXH'}).get_json()
     assert body['arduino_session'] == pi.arduino_session()
 
 
 def test_heartbeat_going_backwards_starts_a_new_session(client, monkeypatch):
     monkeypatch.setattr(pi, '_last_heartbeat', {'millis': 50000, 'arduino_state': 'IDLE', 'received_at': 0})
-    use_serial(monkeypatch, FakeSerial({'SXP': ['HB,1200,IDLE', '0', 'DONE']}))
+    use_serial(monkeypatch, FakeSerial({'SXP': ['HB,1200,IDLE', '0', 'OK']}))
     before = pi.arduino_session()
     body = client.post('/api/command', json={'command': 'SXP'}).get_json()
     assert body['arduino_session'] != before

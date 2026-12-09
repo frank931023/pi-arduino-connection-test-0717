@@ -196,16 +196,21 @@ Pi 端的 `send_command()` 是照這份協定實作的，網頁/PC 控制端不�
 但**下面這幾條規則會直接反映在 `/api/command` 的回應裡**，串接時要知道：
 
 - 回應是**多行純文字**，行數不固定，但**一定以下列其中一行收尾**：
-  - `DONE` —— 指令執行完畢（指令處理是阻塞的，`DONE` 出現時動作已經真的做完）
-  - `ERR: <原指令>` —— 指令看不懂，完全沒有執行
+  - `OK` —— 指令執行完畢（指令處理是阻塞的，`OK` 出現時動作已經真的做完）
+  - `ERROR` —— 指令看不懂、參數不對，或執行時出了問題；前面幾行通常是原因
+- **數值超出範圍時韌體會先回一行原因**，例如升降機 `ESP,200` 會回
+  `Range must be between 82cm to 182cm`。Pi 看到這種拒絕行（開頭是 `Range must be between`，
+  或舊韌體的 `ERR:`）就當成 `ERROR` 結束，再多等 0.5 秒把後面跟著的 `OK` / `ERROR` 一起讀掉，
+  免得那行留在緩衝區、被下一個指令當成自己的結尾。
+- 舊版天車韌體用 `DONE` 收尾，Pi 一樣當成 `OK`。
 - Arduino 會**主動、不定期**插入心跳行 `HB,<開機至今毫秒>,<IDLE|BUSY>`，Pi 端已經
   濾掉了，不會出現在 `arduino_response` 裡，網頁端不需要處理這個格式。
-- 有些指令（校正、歸位）會阻塞好幾秒到數十秒才回 `DONE`，**這是正常現象，不是逾時**。
+- 有些指令（校正、歸位）會阻塞好幾秒到數十秒才回 `OK`，**這是正常現象，不是逾時**。
   真機校正單趟可能超過 30 秒，呼叫這類指令時建議在 `/api/command` 帶較長的 `timeout`
   （見下方 API 說明）。
-- **超出行程不算錯誤**：例如 `SXMA,2000` 若超過目前校正出的最大行程，韌體仍然以 `DONE`
-  收尾，只是中間會多一行 `Exceeded Max travel.`。網頁端要判斷「這次移動有沒有真的執行」，
-  必須掃描 `arduino_response` 裡的訊息行，不能只看 `arduino_result == "DONE"`。
+- **超出行程**：例如 `SXMA,2000` 若超過目前校正出的最大行程，回應中會多一行
+  `Exceeded Max travel.`，機構沒動。韌體就算仍以 `OK` 收尾，網頁端也要掃描 `arduino_response`
+  裡的訊息行，才知道這次移動有沒有真的執行（PC 控制中心會掃）。
 - **移動前必須先校正過**：沒跑過對應軸的 `C`（校正）指令，EEPROM 裡的行程上限是 −1，
   該軸的 `M`（移動）指令會一律回 `Exceeded Max travel.`。建議的開機流程是每軸先
   `C`（校正）→ `H`（歸位）→ 才開始下移動指令；校正值存在 EEPROM，重開機不用重跑。
@@ -237,7 +242,7 @@ Pi 端的 `send_command()` 是照這份協定實作的，網頁/PC 控制端不�
 
 - Arduino 重開機（打開序列埠、斷電）後會忘記位置：滑軌、旋轉、桌面要先**歸位**才能用絕對位置移動
 - `EWC,<F|R>`（改寫 EEPROM 的前 / 後）刻意不做成按鈕，真的需要時從自訂指令送
-- `?` 每台都會送（`/api/status`、`/api/ping` 用它確認 Arduino 有回應）。只回名稱、沒有 `DONE` 的韌體也算有回應：等滿 3 秒後當成 connected，下一個指令送出前先清掉序列埠緩衝（避免遲到的 `DONE` 被當成下一個指令的結尾）；完全不回話才是 disconnected
+- `?` 每台都會送（`/api/status`、`/api/ping` 用它確認 Arduino 有回應）。只回名稱、沒有 `OK` 的韌體也算有回應：等滿 3 秒後當成 connected，下一個指令送出前先清掉序列埠緩衝（避免遲到的 `OK` 被當成下一個指令的結尾）；完全不回話才是 disconnected
 
 ---
 
@@ -320,7 +325,7 @@ Arduino 有問題時多帶一個 `arduino_error`，直接告訴你是哪一種�
 | `arduino_error` | 意義 |
 |---|---|
 | `SERIAL_DISCONNECTED` | 序列埠開不起來——USB 沒接，或 `SERIAL_PORT` 設錯 |
-| `TIMEOUT_NO_TERMINAL` | 埠開得起來，指令也送出去了，但等到 `COMMAND_TIMEOUT` 秒都沒收到 `DONE`/`ERR`——韌體沒燒錄、`BAUD_RATE` 不符，或這個指令真的需要更長時間 |
+| `TIMEOUT_NO_TERMINAL` | 埠開得起來，指令也送出去了，但等到 `COMMAND_TIMEOUT` 秒都沒收到 `OK`/`ERROR`——韌體沒燒錄、`BAUD_RATE` 不符，或這個指令真的需要更長時間 |
 | `DESYNC_RECOVERY_TIMEOUT` | 上一個指令逾時造成錯位，嘗試重新對齊時又逾時了——通常代表 Arduino 已經沒在回應 |
 | `ERROR: ...` | 讀寫過程出錯，通常是 USB 中途被拔掉 |
 
@@ -332,7 +337,7 @@ Arduino 有問題時多帶一個 `arduino_error`，直接告訴你是哪一種�
 
 ### `GET|POST /api/ping`
 
-實際送一則 `?` 給 Arduino 並等到 `DONE`/`ERR`。
+實際送一則 `?` 給 Arduino 並等到 `OK`/`ERROR`。
 
 **成功 200：**
 ```json
@@ -340,7 +345,7 @@ Arduino 有問題時多帶一個 `arduino_error`，直接告訴你是哪一種�
   "status": "success",
   "pi_id": "pi-01",
   "rig_name": "Ceiling Rig Front",
-  "arduino_response": ["Ceiling Rig Front", "DONE"]
+  "arduino_response": ["Ceiling Rig Front", "OK"]
 }
 ```
 
@@ -373,8 +378,8 @@ Content-Type: application/json
   "status": "success",
   "pi_id": "pi-01",
   "command": "SXMA,500",
-  "arduino_result": "DONE",
-  "arduino_response": ["Calling move x", "Max Travel = 10001", "moving toward: 5000", "DONE"],
+  "arduino_result": "OK",
+  "arduino_response": ["Calling move x", "Max Travel = 10001", "moving toward: 5000", "OK"],
   "arduino_session": "3fa9c2-4"
 }
 ```
@@ -383,10 +388,14 @@ Content-Type: application/json
 （打開序列埠會讓 Mega 重開：容器重啟、Pi 重開、USB 重插；心跳的 millis 倒退也算）。
 重開後韌體把當下位置當成 0，之前的位置全部失準。PC 控制中心比對這個值，決定移動前要不要先歸位。
 
-`arduino_result` 也可能是 `"ERR"`——代表韌體看不懂這個指令（例如打錯字），
-但**連線本身是正常的**，所以 HTTP 狀態仍是 200，不是 503。想知道指令有沒有真的
-執行，要掃描 `arduino_response` 裡的訊息行（例如超出行程時韌體仍以 `DONE` 收尾，
-但中間會有 `Exceeded Max travel.` 這一行）。
+`arduino_result` 也可能是 `"ERROR"`——代表韌體拒絕或做不了這個指令（打錯字、超出範圍），
+但**連線本身是正常的**，所以 HTTP 狀態仍是 200，不是 503。原因在 `arduino_response` 裡，例如：
+
+```json
+{ "arduino_result": "ERROR", "arduino_response": ["Range must be between 82cm to 182cm", "ERROR"] }
+```
+
+`OK` 也不保證機構有動：超出行程時回應裡會有 `Exceeded Max travel.` 這一行，要掃描訊息行才知道。
 
 **400**：body 無效、`command` 是空的、含換行或超過 64 字元，或 `timeout` 不是數字／超出範圍
 **409**：另一個指令還在跑（不會排隊，立刻回）：
@@ -395,11 +404,30 @@ Content-Type: application/json
 ```
 **503**：Arduino 斷線或逾時（見上方 `arduino_error` 表）
 
+### `GET /api/log`
+
+這台 Pi 最近 50 個指令的紀錄，**最新在上**，不論是本機網頁、PC 控制中心還是 ACQUA 送的都算
+（`/api/status`、`/api/ping` 的 `?` 查詢不記）。紀錄存在記憶體裡：容器重啟就清空。
+正在跑的指令也在裡面，`lines` 是到目前為止收到的行，所以可以邊跑邊看 Arduino 回了什麼。
+
+```json
+{ "status": "success", "pi_id": "pi-01", "now": 1765260000.5,
+  "running": { "command": "RB", "seconds": 1.2 },
+  "log": [
+    { "id": 8, "command": "RB", "at": 1765259999.3, "lines": ["Rotating"], "running": true,
+      "result": null, "error": null, "seconds": null },
+    { "id": 7, "command": "ESP,200", "at": 1765259990.0, "running": false, "seconds": 0.1,
+      "lines": ["Range must be between 82cm to 182cm", "ERROR"], "result": "ERROR", "error": null } ] }
+```
+
+- `result`：`"OK"` / `"ERROR"`；沒收到收尾（逾時、斷線）時是 `null`，原因在 `error`（例如 `TIMEOUT_NO_TERMINAL`）
+- `at` 與 `now` 都是 Pi 的時鐘（Unix 秒）。PC 用 `now - at` 算多久以前，Pi 與 PC 時鐘不準也不影響
+
 ### 狀態碼一覽
 
 | 狀態碼 | 意義 |
 |---|---|
-| `200` | 指令送達 Arduino，且收到 `DONE`/`ERR` 收尾（`ERR` 是韌體不認得指令，不是連線問題） |
+| `200` | 指令送達 Arduino，且收到 `OK`/`ERROR` 收尾（`ERROR` 是韌體拒絕或做不了，不是連線問題） |
 | `400` | 請求本身有問題（body 無效、參數缺失或格式錯） |
 | `409` | 這台 Pi 正在跑另一個指令（`running` 欄位說明是哪一個） |
 | `503` | Flask 活著，但 Arduino 連不上、沒回應，或逾時 |
@@ -417,7 +445,7 @@ Content-Type: application/json
 |---|---|---|---|
 | `POST /api/set_brightness` | 存在，接收 `{"value": 0-255}` | **已移除**，這個路徑現在回 404 | 任何呼叫這支 API 的功能（例如亮度滑桿）會整個失效，不是回錯誤訊息而是直接 404 |
 | `GET/POST /api/ping` 回應 | `{"response": "OK"}`，`response` 是字串 | `{"rig_name": "...", "arduino_response": [...]}`，**沒有 `response` 這個 key 了**，改成陣列 `arduino_response` | 如果呼叫端讀 `data.response` 會拿到 `undefined`/`None` |
-| `POST /api/command` 回應 | `{"arduino_response": "OK"}`，字串 | `{"arduino_result": "DONE"或"ERR", "arduino_response": [...]}`，**字串變成陣列** | 如果呼叫端把 `arduino_response` 當字串直接顯示，畫面會變成印出一個陣列而不是一行文字；要改成 join 或逐行渲染 |
+| `POST /api/command` 回應 | `{"arduino_response": "OK"}`，字串 | `{"arduino_result": "OK"或"ERROR", "arduino_response": [...]}`，**字串變成陣列** | 如果呼叫端把 `arduino_response` 當字串直接顯示，畫面會變成印出一個陣列而不是一行文字；要改成 join 或逐行渲染 |
 | `GET /api/status` 的 `arduino_error` 值 | `NO_RESPONSE_FROM_ARDUINO` | `TIMEOUT_NO_TERMINAL`，另外新增 `DESYNC_RECOVERY_TIMEOUT` | 如果呼叫端用字串比對這個值來決定顯示文字，要更新對照表 |
 | `GET /api/status` | 只有 `arduino_status`/`arduino_error` | 多了 `rig_name`（連線成功時）、`heartbeat`（剛好收到心跳時） | 沒用到的話不影響，但可以拿來加強顯示（例如顯示天車 IDLE/BUSY 狀態） |
 
@@ -428,7 +456,7 @@ Content-Type: application/json
 > **狀態：已對接完成。** `pc-led-controller`（現名 Motion Control Center）已經移除亮度滑桿與
 > `/api/pi/<id>/brightness`，改成一整排對應本文件「指令表」的按鈕（依車種從 `/api/commands` 產生，加上自訂指令），
 > 並正確處理 `arduino_response` 是陣列、`arduino_result` 分
-> `DONE`/`ERR`、超出行程時仍回 `DONE` 這些格式。按鈕與逾時從 `/api/commands` 讀取，`arduino_status: "busy"`
+> `OK`/`ERROR`、超出行程時多一行 `Exceeded Max travel.` 這些格式，Devices 頁的指令區顯示這裡的 `/api/log`。按鈕與逾時從 `/api/commands` 讀取，`arduino_status: "busy"`
 > 與 `409` 顯示成 **Busy**。細節見 `../pc-led-controller/README.md`。
 
 ---
