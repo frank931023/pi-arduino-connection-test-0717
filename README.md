@@ -198,19 +198,20 @@ Pi 端的 `send_command()` 是照這份協定實作的，網頁/PC 控制端不�
 - 回應是**多行純文字**，行數不固定，但**一定以下列其中一行收尾**：
   - `OK` —— 指令執行完畢（指令處理是阻塞的，`OK` 出現時動作已經真的做完）
   - `ERROR` —— 指令看不懂、參數不對，或執行時出了問題；前面幾行通常是原因
+- **查詢指令**（`SXP`、`EGP`、`RP`…）先回數值那一行，再回 `OK`，例如 `["120", "OK"]`。
 - **數值超出範圍時韌體會先回一行原因**，例如升降機 `ESP,200` 會回
-  `Range must be between 82cm to 182cm`。Pi 看到這種拒絕行（開頭是 `Range must be between`，
-  或舊韌體的 `ERR:`）就當成 `ERROR` 結束，再多等 0.5 秒把後面跟著的 `OK` / `ERROR` 一起讀掉，
+  `Range must be between 82cm to 182cm`。Pi 看到這種拒絕行（開頭是 `Range must be between`）
+  就當成 `ERROR` 結束，再多等 0.5 秒把後面跟著的 `OK` / `ERROR` 一起讀掉，
   免得那行留在緩衝區、被下一個指令當成自己的結尾。
-- 舊版天車韌體用 `DONE` 收尾，Pi 一樣當成 `OK`。
+- 結果行之後韌體會印提示字元 `>> `（後面沒有換行），它會黏在下一個回應第一行的前面。Pi 讀每一行時
+  先把開頭的 `>>` 拿掉，否則下一個指令只回 `OK` 時會讀成 `>> OK`，一直等到逾時。
 - Arduino 會**主動、不定期**插入心跳行 `HB,<開機至今毫秒>,<IDLE|BUSY>`，Pi 端已經
   濾掉了，不會出現在 `arduino_response` 裡，網頁端不需要處理這個格式。
 - 有些指令（校正、歸位）會阻塞好幾秒到數十秒才回 `OK`，**這是正常現象，不是逾時**。
   真機校正單趟可能超過 30 秒，呼叫這類指令時建議在 `/api/command` 帶較長的 `timeout`
   （見下方 API 說明）。
-- **超出行程**：例如 `SXMA,2000` 若超過目前校正出的最大行程，回應中會多一行
-  `Exceeded Max travel.`，機構沒動。韌體就算仍以 `OK` 收尾，網頁端也要掃描 `arduino_response`
-  裡的訊息行，才知道這次移動有沒有真的執行（PC 控制中心會掃）。
+- **超出行程**：例如 `SXMA,2000` 若超過目前校正出的最大行程，韌體回一行 `Exceeded Max travel.`
+  再以 `ERROR` 收尾，機構沒動。
 - **移動前必須先校正過**：沒跑過對應軸的 `C`（校正）指令，EEPROM 裡的行程上限是 −1，
   該軸的 `M`（移動）指令會一律回 `Exceeded Max travel.`。建議的開機流程是每軸先
   `C`（校正）→ `H`（歸位）→ 才開始下移動指令；校正值存在 EEPROM，重開機不用重跑。
@@ -395,7 +396,7 @@ Content-Type: application/json
 { "arduino_result": "ERROR", "arduino_response": ["Range must be between 82cm to 182cm", "ERROR"] }
 ```
 
-`OK` 也不保證機構有動：超出行程時回應裡會有 `Exceeded Max travel.` 這一行，要掃描訊息行才知道。
+超出行程也一樣是 `ERROR`，原因行是 `Exceeded Max travel.`。
 
 **400**：body 無效、`command` 是空的、含換行或超過 64 字元，或 `timeout` 不是數字／超出範圍
 **409**：另一個指令還在跑（不會排隊，立刻回）：
@@ -456,7 +457,7 @@ Content-Type: application/json
 > **狀態：已對接完成。** `pc-led-controller`（現名 Motion Control Center）已經移除亮度滑桿與
 > `/api/pi/<id>/brightness`，改成一整排對應本文件「指令表」的按鈕（依車種從 `/api/commands` 產生，加上自訂指令），
 > 並正確處理 `arduino_response` 是陣列、`arduino_result` 分
-> `OK`/`ERROR`、超出行程時多一行 `Exceeded Max travel.` 這些格式，Devices 頁的指令區顯示這裡的 `/api/log`。按鈕與逾時從 `/api/commands` 讀取，`arduino_status: "busy"`
+> `OK`/`ERROR`、超出範圍的原因行（`Range must be between …`、`Exceeded Max travel.`）這些格式，Devices 頁的指令區顯示這裡的 `/api/log`。按鈕與逾時從 `/api/commands` 讀取，`arduino_status: "busy"`
 > 與 `409` 顯示成 **Busy**。細節見 `../pc-led-controller/README.md`。
 
 ---

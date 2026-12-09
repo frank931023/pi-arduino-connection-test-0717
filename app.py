@@ -6,10 +6,12 @@ Raspberry Pi 端 - 接收 PC 指令並控制 Arduino
 
 Arduino 韌體協定:
   - 每個指令的回應是多行純文字,最後一行是結果:`OK` = 完成,`ERROR` = 失敗或有問題。
+    查詢指令(SXP、EGP、RP…)先回數值那一行,再回 `OK`。
     中間可能安靜好幾秒(校正動作是阻塞的),不能用「多久沒回應」判斷指令結束。
   - 例外:升降機(ESP)收到 82–182 cm 以外的值時回 `Range must be between 82cm to 182cm`,
     這一行本身就代表失敗(後面若還有 `ERROR` / `OK` 也一併讀掉,見 REJECTIONS)。
-  - 舊版天車韌體用 `DONE` / `ERR: <原指令>` 收尾,一樣認得(分別當成 OK / ERROR)。
+  - 結果行之後韌體會印提示字元 `>> `(後面沒有換行),它會黏在下一個回應的第一行前面,
+    讀每一行時先拿掉(見 PROMPT_RE)。
   - 韌體會不定期主動插入心跳行 `HB,<millis>,<IDLE|BUSY>`,任何時候都可能出現
     (包含指令回應正中間),必須濾掉,不算進回應內容也不能當結尾訊號。
   - 指令逾時後,遲到的結果行可能還在路上,下一個指令送出前必須先讀到它,
@@ -65,12 +67,14 @@ _serial_lock = threading.Lock()
 _last_connect_attempt = 0.0
 RECONNECT_INTERVAL = 5.0  # 秒；避免每個請求都重試而拖慢回應
 
-# 一行回應若是這些之一,指令就結束了:值是回報給 PC 的結果(arduino_result)。
-TERMINALS = {'OK': 'OK', 'ERROR': 'ERROR', 'DONE': 'OK'}   # DONE: 舊版天車韌體
+# 一行回應若是這些之一,指令就結束了,它就是回報給 PC 的結果(arduino_result)。
+RESULTS = ('OK', 'ERROR')
 # 也當成結束的行(開頭比對):韌體直接拒絕,不一定再補一行 ERROR。
-REJECTIONS = ('Range must be between', 'ERR:')              # ERR: <指令>: 舊版天車韌體
+REJECTIONS = ('Range must be between',)
 # 拒絕訊息之後最多再等這麼久,把可能跟著來的 ERROR / OK 一併讀掉,免得留給下一個指令。
 REJECTION_GRACE = 0.5
+# 韌體的提示字元 `>> `:沒拿掉的話下一個指令只回 `OK` 時會讀成 `>> OK`,永遠等不到結尾。
+PROMPT_RE = re.compile(r'^(?:>+\s*)+')
 
 # 上一個指令逾時、沒讀到結果行就是 desync 狀態:那個遲到的結果行
 # 可能還在路上,必須在下一個指令送出前先讀掉,否則回應永遠錯位。
@@ -219,10 +223,15 @@ def open_serial():
         return _connect_serial()
 
 
+def _decode(raw):
+    """One line from the Arduino, without the `>> ` prompt in front of it ('' if nothing is left)."""
+    return PROMPT_RE.sub('', raw.decode('utf-8', errors='replace').strip())
+
+
 def _result_of(line):
     """'OK' / 'ERROR' when this line ends a command, else None."""
-    if line in TERMINALS:
-        return TERMINALS[line]
+    if line in RESULTS:
+        return line
     if line.startswith(REJECTIONS):
         return 'ERROR'
     return None
@@ -230,7 +239,7 @@ def _result_of(line):
 
 def _read_until_terminal(deadline, lines=None):
     """
-    持續讀行直到出現結果行(OK / ERROR / 拒絕訊息,見 TERMINALS、REJECTIONS),或超過 deadline。
+    持續讀行直到出現結果行(OK / ERROR / 拒絕訊息,見 RESULTS、REJECTIONS),或超過 deadline。
     心跳行(HB,...)會被濾掉，不算進回傳的 lines，也不能當結尾訊號。
     lines: 讀到的行即時加進這個 list(指令紀錄用它顯示跑到一半的回應)。
 
@@ -241,7 +250,7 @@ def _read_until_terminal(deadline, lines=None):
         raw = ser.readline()  # ser.timeout 很短(1 秒)，讀不到東西就回來讓外層檢查 deadline
         if not raw:
             continue
-        line = raw.decode('utf-8', errors='replace').strip()
+        line = _decode(raw)
         if not line:
             continue
         if line.startswith('HB,'):
@@ -251,7 +260,7 @@ def _read_until_terminal(deadline, lines=None):
         result = _result_of(line)
         if result is None:
             continue
-        if line not in TERMINALS:
+        if line not in RESULTS:
             _read_trailing_result(lines)
         return True, lines, result
     return False, lines, None
@@ -264,8 +273,8 @@ def _read_trailing_result(lines):
         raw = ser.readline()
     finally:
         ser.timeout = saved
-    line = raw.decode('utf-8', errors='replace').strip() if raw else ''
-    if line in TERMINALS:
+    line = _decode(raw)
+    if line in RESULTS:
         lines.append(line)
 
 

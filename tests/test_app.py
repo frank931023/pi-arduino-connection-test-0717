@@ -92,10 +92,45 @@ def test_elevator_range_message_ends_the_command(client, monkeypatch, answer):
     assert client.post('/api/command', json={'command': 'EGP'}).get_json()['arduino_response'] == ['120', 'OK']
 
 
-@pytest.mark.parametrize('answer, result', [(['moved', 'DONE'], 'OK'), (['ERR: NOPE'], 'ERROR')])
-def test_older_firmware_endings_still_work(client, monkeypatch, answer, result):
-    use_serial(monkeypatch, FakeSerial({'NOPE': answer}))
-    assert client.post('/api/command', json={'command': 'NOPE'}).get_json()['arduino_result'] == result
+class PromptSerial(FakeSerial):
+    """
+    A byte stream like the real port: after every answer the firmware prints a `>> ` prompt
+    (`prompt`), with no newline after it, so it is read in front of the next answer's first line.
+    """
+
+    def __init__(self, script, prompt):
+        super().__init__(script)
+        self.prompt = prompt
+        self.stream = ''
+
+    def write(self, data):
+        cmd = data.decode().rstrip('\n')
+        self.written.append(cmd)
+        self.stream += ''.join(line + '\r\n' for line in self.script.get(cmd, ['ERROR'])) + self.prompt
+
+    def readline(self):
+        head, newline, rest = self.stream.partition('\n')   # no newline: what came before the timeout
+        self.stream = rest
+        return (head + newline).encode()
+
+    def reset_input_buffer(self):
+        self.stream = ''
+
+
+@pytest.mark.parametrize('prompt', ['>> ', '>>\r\n'])
+def test_the_prompt_after_each_result_is_not_part_of_the_next_answer(client, monkeypatch, prompt):
+    """
+    Without this, an answer of only OK reads as '>> OK' and the command waits until its timeout.
+    A query (SXP) answers its number, then OK, then the prompt.
+    """
+    monkeypatch.setattr(pi, 'REJECTION_GRACE', 0.01)
+    use_serial(monkeypatch, PromptSerial({'SXH': ['OK'], 'SXP': ['12', 'OK'],
+                                          'ESP,200': ['Range must be between 82cm to 182cm']}, prompt))
+    answers = [client.post('/api/command', json={'command': cmd, 'timeout': 1}).get_json()
+               for cmd in ('SXH', 'SXH', 'ESP,200', 'SXP')]
+    assert [(a['arduino_result'], a['arduino_response']) for a in answers] == [
+        ('OK', ['OK']), ('OK', ['OK']),
+        ('ERROR', ['Range must be between 82cm to 182cm']), ('OK', ['12', 'OK'])]
 
 
 def test_timeout_marks_desync_and_next_command_skips_the_late_ok(client, monkeypatch):

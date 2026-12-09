@@ -14,7 +14,7 @@ the front and rear table carts.
               move_by  relative move, sent as "<prefix>,<delta>"
             `min` / `max` on a move are the limits the firmware documents.
 
-`timeout` (seconds) is how long the Pi waits for DONE/ERR. None means "use the Pi's
+`timeout` (seconds) is how long the Pi waits for OK/ERROR. None means "use the Pi's
 COMMAND_TIMEOUT": calibrate / home / move can take well over 30 s on the real rig at
 low speed, so they follow the one configurable default instead of a guessed number.
 
