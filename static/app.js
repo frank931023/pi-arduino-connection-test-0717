@@ -208,6 +208,8 @@ function tickElapsed() {
 /** OK -> Done; ERROR -> why, as far as the answer tells (same labels as the PC control center). */
 function resultLabel(result, lines) {
   if (result === 'OK') return { text: 'Done', cls: 'ok' };
+  // "?" answered with the rig name but no OK / ERROR line: an answer all the same
+  if (result == null) return lines.length ? { text: 'Answered, no OK', cls: 'warn' } : { text: 'No answer', cls: 'fail' };
   const text = lines.join(' ');
   if (/max travel\s*=\s*-\d/i.test(text)) return { text: 'Not calibrated', cls: 'warn' };
   if (/range must be|exceeded max travel/i.test(text)) return { text: 'Out of range', cls: 'warn' };

@@ -52,7 +52,9 @@ APP_VERSION = os.getenv('APP_VERSION', 'dev')  # image build 時寫入（git com
 COMMAND_TIMEOUT = float(os.getenv('COMMAND_TIMEOUT', '130'))
 # 請求可指定的 timeout 上限。PC 端從 /api/status 讀這兩個值，不自己寫死。
 MAX_COMMAND_TIMEOUT = float(os.getenv('MAX_COMMAND_TIMEOUT', '300'))
-# /api/status 與 /api/ping 送 `?` 的等待上限。要短：等待期間序列埠被佔住，指令得排隊。
+# `?`(問機台名稱):狀態檢查、Test、自訂指令打 `?` 都一樣——最多等 PROBE_TIMEOUT,
+# 有回話就算數(有沒有 OK 都行,見 send_command 的 reply_is_enough)。要短:等待期間序列埠被佔住。
+PROBE = '?'
 PROBE_TIMEOUT = 3.0
 MAX_COMMAND_LENGTH = 64
 # 指令紀錄（GET /api/log）保留最近幾筆。PC 控制中心的指令區就是讀這裡，
@@ -435,7 +437,7 @@ def status():
     if job:
         body.update(arduino_status="busy", running=job)
     else:
-        connected, result = send_command("?", timeout=PROBE_TIMEOUT, reply_is_enough=True)
+        connected, result = send_command(PROBE, timeout=PROBE_TIMEOUT, reply_is_enough=True)
         if connected:
             body.update(arduino_status="connected", rig_name=rig_name(result["lines"]))
         else:
@@ -455,12 +457,14 @@ def status():
 
 @app.route('/api/ping', methods=['GET', 'POST'])
 def ping():
-    """測試 Arduino 連線，送 `?` 查詢天車名稱作為存活確認"""
-    job = current_job()
-    if job:
-        return busy_response(job)
-
-    connected, result = send_command("?", timeout=PROBE_TIMEOUT, reply_is_enough=True)
+    """
+    測試 Arduino 連線，送 `?` 查詢天車名稱作為存活確認。
+    有人按了 Test 才會呼叫這裡，所以記進指令紀錄（/api/status 每幾秒的 `?` 不記）。
+    """
+    outcome = run_logged(PROBE)
+    if outcome is None:
+        return busy_response(current_job())
+    connected, result = outcome
     if not connected:
         return fail(result, 503)
     return ok(rig_name=rig_name(result["lines"]),
@@ -474,9 +478,33 @@ def log():
     Arduino's answer so far: {"id", "command", "at" (epoch s), "lines", "result" ("OK" | "ERROR" |
     None), "error" (why nothing came back, e.g. TIMEOUT_NO_TERMINAL), "seconds", "running"}.
     "now" is this Pi's clock, so a client can tell an entry's age even if its own clock differs.
-    The status probes (`?` every few seconds) are not in it.
+    A Test (/api/ping) is in it; the status probes (`?` every few seconds) are not. A `?` answered
+    without a result line has result None and error None.
     """
     return ok(log=command_log(), running=current_job(), now=time.time())
+
+
+def run_logged(cmd, timeout=None):
+    """
+    The one way a person's command reaches the Arduino (/api/command, and Test = /api/ping):
+    one at a time, and listed in the command log. `?` is always the quick probe: PROBE_TIMEOUT at
+    most and any answer counts, so a firmware that answers it without OK never blocks the port.
+    Returns send_command's (connected, result), or None when another command is running.
+    """
+    if not _begin_job(cmd):
+        return None
+    entry = _log_begin(cmd)
+    connected, result = False, "ERROR: the command did not finish"
+    try:
+        if cmd == PROBE:
+            connected, result = send_command(cmd, timeout=PROBE_TIMEOUT, reply_is_enough=True,
+                                              lines=entry["lines"])
+        else:
+            connected, result = send_command(cmd, timeout=timeout, lines=entry["lines"])
+    finally:
+        _end_job()
+        _log_end(entry, connected, result)
+    return connected, result
 
 
 @app.route('/api/command', methods=['POST'])
@@ -505,20 +533,15 @@ def command():
     if error:
         return fail(error, 400)
 
-    if not _begin_job(cmd):
+    outcome = run_logged(cmd, timeout)
+    if outcome is None:
         return busy_response(current_job())
-    entry = _log_begin(cmd)
-    connected, result = False, "ERROR: the command did not finish"
-    try:
-        connected, result = send_command(cmd, timeout=timeout, lines=entry["lines"])
-    finally:
-        _end_job()
-        _log_end(entry, connected, result)
-
+    connected, result = outcome
     if not connected:
         return fail(result, 503, command=cmd)
     return ok(command=cmd,
-              arduino_result=result["terminal"],   # "OK" 或 "ERROR"(沒做成，原因在 arduino_response)
+              # "OK" 或 "ERROR"(沒做成，原因在 arduino_response);`?` 只回名稱、沒有 OK 時是 None
+              arduino_result=result["terminal"],
               arduino_response=result["lines"],    # 完整多行回應，逐行陣列
               # 這個指令執行完時 Arduino 的開機識別；跟之前不同 = 中途重開過（見 arduino_session）
               arduino_session=arduino_session())

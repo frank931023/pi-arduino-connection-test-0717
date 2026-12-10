@@ -7,7 +7,7 @@ Arduino，控制一台車：Camera lift、Ceiling（前 / 後）、Dixie、HAT�
 
 另外在 **`http://<Pi 的 IP>:5000/`** 有一個**本機網頁**（英文介面，風格同 PC 的 Motion Control Center），
 可以單獨檢查這一台 Pi：Arduino 連線狀態、機台名稱、最近一次心跳、序列埠設定，並直接送出所有指令
-（依車種：滑軌 Calibrate／Home／Position／Move to／Move by、旋轉、升降、桌面……、自訂指令），結果記在下方紀錄。
+（依車種：滑軌 Home／Position／Move to／Move by、旋轉、升降、桌面……、自訂指令），結果記在下方紀錄。
 日常操作請用 PC 控制中心——它管理所有 Pi。**同一台 Pi 同時只跑一個指令**，不論指令來自 PC、本機網頁
 還是腳本：前一個還沒結束時，後來的會立刻收到 `409`，PC 端顯示 **Busy**。
 
@@ -225,7 +225,7 @@ Pi 端的 `send_command()` 是照這份協定實作的，網頁/PC 控制端不�
 
 | 指令 | 說明 |
 |---|---|
-| `SXC` / `SYC` / `SZC` | 校正（已經校正過，不用再做） |
+| `SXC` / `SYC` / `SZC` | 校正（已經校正過，不用再做；沒有按鈕，從自訂指令送） |
 | `SXH` / `SYH` / `SZH` | 歸位，歸位開關 = 0 |
 | `SXP` / `SYP` / `SZP` | 查詢目前位置（mm） |
 | `SXMA,<mm>` / `SYMA,<mm>` / `SZMA,<mm>` | 移動到絕對位置（mm） |
@@ -242,8 +242,8 @@ Pi 端的 `send_command()` 是照這份協定實作的，網頁/PC 控制端不�
 | Table cart（`table`，前 / 後） | `TO,<mm>` 打開桌面到 725 ~ 775 mm、`TF` 收起、`TH` 歸位、`TP` 查詢、`TC` 校正（量馬達要走幾步到最上面）；Y 滑軌；`ERC` 讀前 / 後 |
 
 - Arduino 重開機（打開序列埠、斷電）後會忘記位置：滑軌、旋轉、桌面要先**歸位**才能用絕對位置移動
-- `EWC,<F|R>`（改寫 EEPROM 的前 / 後）刻意不做成按鈕，真的需要時從自訂指令送
-- `?` 每台都會送（`/api/status`、`/api/ping` 用它確認 Arduino 有回應）。只回名稱、沒有 `OK` 的韌體也算有回應：等滿 3 秒後當成 connected，下一個指令送出前先清掉序列埠緩衝（避免遲到的 `OK` 被當成下一個指令的結尾）；完全不回話才是 disconnected
+- 校正（`SXC` / `SYC` / `SZC` / `RC` / `TC`）與 `EWC,<F|R>`（改寫 EEPROM 的前 / 後）刻意不做成按鈕：校正一次就存在 EEPROM，真的需要時從自訂指令送
+- `?`（問機台名稱）不論從哪裡送——`/api/status` 每幾秒的檢查、Test（`/api/ping`）、自訂指令打 `?`——都是同一套：最多等 3 秒，有回話就算數，不要求 `OK`，所以不會卡住。只回名稱、沒有 `OK` 的韌體也算有回應（`arduino_result` 是 `null`）：等滿 3 秒後當成 connected，下一個指令送出前先清掉序列埠緩衝（避免遲到的 `OK` 被當成下一個指令的結尾）；完全不回話才是 disconnected
 
 ---
 
@@ -268,12 +268,14 @@ Pi 端的 `send_command()` 是照這份協定實作的，網頁/PC 控制端不�
 每個指令的 `timeout` 都已填好：沒特別指定的（校正、歸位、移動）就是 `COMMAND_TIMEOUT`。
 內容依 `CART` 而定（5 種車各一份）。`move` 是絕對移動（PC 的「Home & park」也用它）、`move_by` 是相對移動；
 有 `min` / `max` 的是韌體文件寫的範圍，網頁會擋掉超出的值。
+只查詢、不會動的按鈕帶 `"query": true`（`SXP` 之類的位置、`ERC`）；其他按鈕都會動，PC 控制中心送之前會先跳確認視窗。
 
 ```json
 { "status": "success", "pi_id": "pi-05", "cart": "hat", "cart_label": "HAT cart", "default_timeout": 130,
   "home_sequence": ["SXH", "SYH", "SZH", "RH"],
   "groups": [ { "title": "X Axis", "range": "mm from home",
-                "actions": [ { "cmd": "SXC", "label": "Calibrate", "timeout": 130 }, ... ],
+                "actions": [ { "cmd": "SXH", "label": "Home", "timeout": 130 },
+                             { "cmd": "SXP", "label": "Position", "timeout": 10, "query": true } ],
                 "move": { "prefix": "SXMA", "label": "Move to", "unit": "mm", "timeout": 130 },
                 "move_by": { "prefix": "SXMR", "label": "Move by", "unit": "mm", "timeout": 130 } },
               { "title": "Rotation", "range": "-180° – 180°", "actions": [ ... ],
@@ -408,7 +410,7 @@ Content-Type: application/json
 ### `GET /api/log`
 
 這台 Pi 最近 50 個指令的紀錄，**最新在上**，不論是本機網頁、PC 控制中心還是 ACQUA 送的都算
-（`/api/status`、`/api/ping` 的 `?` 查詢不記）。紀錄存在記憶體裡：容器重啟就清空。
+（按 Test 的 `/api/ping` 會記；`/api/status` 每幾秒自動送的 `?` 不記）。紀錄存在記憶體裡：容器重啟就清空。
 正在跑的指令也在裡面，`lines` 是到目前為止收到的行，所以可以邊跑邊看 Arduino 回了什麼。
 
 ```json

@@ -224,6 +224,23 @@ def test_log_shows_a_running_command_and_its_lines_so_far(client, monkeypatch, e
     assert (entry['running'], entry['result'], entry['lines']) == (False, 'OK', ['calibrating', 'OK'])
 
 
+def test_log_shows_a_test_with_the_arduinos_answer(client, monkeypatch, empty_log):
+    """Test (/api/ping) is something a person did, so it is listed; the 5 s status probes are not."""
+    use_serial(monkeypatch, FakeSerial({'?': ['HAT rig', 'OK']}))
+    client.get('/api/status')
+    assert client.post('/api/ping').get_json()['rig_name'] == 'HAT rig'
+    log = client.get('/api/log').get_json()['log']
+    assert [(e['command'], e['result'], e['lines']) for e in log] == [('?', 'OK', ['HAT rig', 'OK'])]
+
+
+def test_log_shows_a_test_that_got_no_answer(client, monkeypatch, empty_log):
+    use_serial(monkeypatch, None)
+    monkeypatch.setattr(pi, '_last_connect_attempt', pi.time.monotonic())   # no reconnect attempt
+    assert client.post('/api/ping').status_code == 503
+    entry = client.get('/api/log').get_json()['log'][0]
+    assert (entry['command'], entry['result'], entry['error']) == ('?', None, 'SERIAL_DISCONNECTED')
+
+
 def test_log_records_why_nothing_came_back(client, monkeypatch, empty_log):
     use_serial(monkeypatch, FakeSerial({'SXC': ['moving']}))
     client.post('/api/command', json={'command': 'SXC', 'timeout': 0.05})
@@ -293,6 +310,33 @@ def test_probe_answered_without_ok_counts_as_connected(client, monkeypatch):
     assert client.get('/api/ping').get_json()['rig_name'] == 'Camera Lift Rig'
 
 
+@pytest.mark.parametrize('send', [lambda c: c.post('/api/ping'),
+                                  lambda c: c.post('/api/command', json={'command': '?', 'timeout': 130})],
+                         ids=['Test', 'typed ?'])
+def test_a_question_mark_is_the_quick_probe_however_it_is_sent(client, monkeypatch, send):
+    """Without OK it must not wait the command timeout, nor leave the next command waiting (desync)."""
+    monkeypatch.setattr(pi, 'PROBE_TIMEOUT', 0.05)
+    use_serial(monkeypatch, FakeSerial({'?': ['Camera Lift Rig'], 'SXP': ['12', 'OK']}))
+    started = pi.time.monotonic()
+    assert send(client).status_code == 200
+    assert pi.time.monotonic() - started < 2 and not pi._desynced
+    assert client.post('/api/command', json={'command': 'SXP'}).get_json()['arduino_response'] == ['12', 'OK']
+    entry = client.get('/api/log').get_json()['log'][1]
+    assert (entry['command'], entry['result'], entry['lines']) == ('?', None, ['Camera Lift Rig'])
+
+
+def test_typed_question_mark_answer(client, monkeypatch):
+    use_serial(monkeypatch, FakeSerial({'?': ['HAT rig', 'OK']}))
+    body = client.post('/api/command', json={'command': '?'}).get_json()
+    assert (body['arduino_result'], body['arduino_response']) == ('OK', ['HAT rig', 'OK'])
+
+
+def test_test_waits_for_a_running_command(client, monkeypatch):
+    monkeypatch.setattr(pi, '_job', {'command': 'SXH', 'started': pi.time.monotonic()})
+    resp = client.post('/api/ping')
+    assert resp.status_code == 409 and resp.get_json()['running']['command'] == 'SXH'
+
+
 def test_silent_probe_is_disconnected(client, monkeypatch):
     monkeypatch.setattr(pi, 'PROBE_TIMEOUT', 0.05)
     use_serial(monkeypatch, FakeSerial({'?': []}))
@@ -315,8 +359,8 @@ def test_command_catalog_has_every_timeout_filled_in(client, monkeypatch):
     entries = [a for g in body['groups'] for a in g['actions']]
     entries += [g[kind] for g in body['groups'] for kind in commands.MOVE_KINDS if kind in g]
     assert entries and all(e['timeout'] > 0 for e in entries)
-    calibrate = next(a for a in body['groups'][0]['actions'] if a['cmd'] == 'SXC')
-    assert calibrate['timeout'] == pi.COMMAND_TIMEOUT
+    home = next(a for a in body['groups'][0]['actions'] if a['cmd'] == 'SXH')
+    assert home['timeout'] == pi.COMMAND_TIMEOUT
     assert body['home_sequence'] == ['SXH', 'SYH', 'SZH', 'RH']
     assert body['cart'] == 'hat' and body['cart_label'] == 'HAT cart'
 

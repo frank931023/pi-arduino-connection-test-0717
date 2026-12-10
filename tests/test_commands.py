@@ -19,18 +19,19 @@ def offered(cart):
 
 
 def rail(axis):
-    return {f'S{axis}{suffix}' for suffix in ('C', 'H', 'P', 'MA', 'MR')}
+    return {f'S{axis}{suffix}' for suffix in ('H', 'P', 'MA', 'MR')}
 
 
-# From the firmware command list, minus EWC (rewrites EEPROM: custom command box only)
-# and "?" (the rig-name query every Pi sends on its own for its status).
+# From the firmware command list, minus the calibrate commands and EWC (custom command box
+# only) and "?" (the rig-name query every Pi sends on its own for its status).
 FIRMWARE = {
-    'camera-lift': {'EGP', 'ESP', 'SXH', 'SXC', 'SXML', 'SXMR', 'SXP'},
+    'camera-lift': {'EGP', 'ESP', 'SXH', 'SXML', 'SXMR', 'SXP'},
     'ceiling': rail('X') | rail('Y') | rail('Z') | {'RH', 'RM', 'RP', 'ERC'},
-    'dixie': {'RP', 'RT', 'RB', 'RH', 'RC'} | rail('Y'),
-    'hat': rail('X') | rail('Y') | rail('Z') | {'RC', 'RH', 'RP', 'RM'},
-    'table': {'TP', 'TO', 'TF', 'TH', 'TC', 'ERC'} | rail('Y'),
+    'dixie': {'RP', 'RT', 'RB', 'RH'} | rail('Y'),
+    'hat': rail('X') | rail('Y') | rail('Z') | {'RH', 'RP', 'RM'},
+    'table': {'TP', 'TO', 'TF', 'TH', 'ERC'} | rail('Y'),
 }
+CALIBRATE = {'SXC', 'SYC', 'SZC', 'RC', 'TC'}
 
 
 def test_there_is_a_catalog_for_every_kind_of_cart():
@@ -40,6 +41,24 @@ def test_there_is_a_catalog_for_every_kind_of_cart():
 @pytest.mark.parametrize('cart', list(commands.CARTS))
 def test_each_cart_offers_exactly_its_firmwares_commands(cart):
     assert offered(cart) == FIRMWARE[cart]
+
+
+@pytest.mark.parametrize('cart', list(commands.CARTS))
+def test_no_cart_has_a_calibrate_button(cart):
+    actions = [a for g in commands.CARTS[cart]['groups'] for a in g['actions']]
+    assert not {a['cmd'] for a in actions} & CALIBRATE
+    assert not [a for a in actions if 'calibrat' in a['label'].lower()]
+
+
+# The firmware's queries: they only answer. Every other button moves something, and the UIs
+# ask before sending it, so a moving command must never be flagged as a query.
+QUERIES = {'SXP', 'SYP', 'SZP', 'RP', 'EGP', 'TP', 'ERC'}
+
+
+@pytest.mark.parametrize('cart', list(commands.CARTS))
+def test_only_the_firmwares_queries_are_flagged_as_queries(cart):
+    actions = [a for g in commands.CARTS[cart]['groups'] for a in g['actions']]
+    assert {a['cmd'] for a in actions if a.get('query')} == offered(cart) & QUERIES
 
 
 @pytest.mark.parametrize('cart', list(commands.CARTS))
@@ -85,7 +104,7 @@ def test_catalog_fills_in_every_timeout():
     entries += [g[k] for g in body['groups'] for k in commands.MOVE_KINDS if k in g]
     assert all(e['timeout'] > 0 for e in entries)
     assert next(a for a in entries if a.get('cmd') == 'TP')['timeout'] == commands.QUERY_TIMEOUT
-    assert next(a for a in entries if a.get('cmd') == 'TC')['timeout'] == 130
+    assert next(a for a in entries if a.get('cmd') == 'TH')['timeout'] == 130
 
 
 def test_catalog_does_not_change_the_shared_groups():
