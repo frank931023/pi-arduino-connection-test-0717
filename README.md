@@ -5,10 +5,10 @@ Arduino，控制一台車：Camera lift、Ceiling（前 / 後）、Dixie、HAT�
 
 這個應用主要是 Arduino 的 API 端點，是網頁/PC 控制端跟實體機構之間唯一的橋樑。
 
-另外在 **`http://<Pi 的 IP>:5000/`** 有一個**本機網頁**（英文介面，風格同 PC 的 Motion Control Center），
-可以單獨檢查這一台 Pi：Arduino 連線狀態、機台名稱、最近一次心跳、序列埠設定，並直接送出所有指令
-（依車種：滑軌 Home／Position／Move to／Move by、旋轉、升降、桌面……、自訂指令），結果記在下方紀錄。
-日常操作請用 PC 控制中心——它管理所有 Pi。**同一台 Pi 同時只跑一個指令**，不論指令來自 PC、本機網頁
+另外在 **`http://<Pi 的 IP>:5000/`** 有一個**唯讀的本機網頁**（英文介面，風格同 PC 的 Motion Control Center），
+只用來看這一台 Pi：Arduino 連線狀態、機台名稱、最近一次心跳、序列埠設定，以及最近 50 個指令和 Arduino 的回應
+（`/api/log`，不論從哪裡送的）。**它不能送任何指令**：會動機構的操作只在 PC 控制中心做（同一套確認視窗與鎖定）。
+控制中心 Devices 頁的 **Pi page ↗** 會在新分頁開啟這個網頁。**同一台 Pi 同時只跑一個指令**，不論指令來自 PC、ACQUA
 還是腳本：前一個還沒結束時，後來的會立刻收到 `409`，PC 端顯示 **Busy**。
 
 **沒接 Arduino 也能啟動**：容器、API、本機網頁照常運作，狀態顯示 No Arduino；插上 Arduino 後
@@ -24,7 +24,7 @@ PC：Motion Control Center (port 5001) + Beszel hub (port 8090)
         │  HTTP API                         ▲ WebSocket（健康資料，選用）
         ▼                                   │
 Raspberry Pi ── docker compose ─────────────┼───────────────────────────
-  ├── arduino-controller (Flask, port 5000)  ← 這個 repo：API + 本機網頁
+  ├── arduino-controller (Flask, port 5000)  ← 這個 repo：API + 唯讀本機網頁
   │       │  Serial over USB (115200)       │
   │       ▼                                 │
   │   Arduino（這台 Pi 控制的那台車的韌體，.env 的 CART）
@@ -34,11 +34,11 @@ Raspberry Pi ── docker compose ─────────────┼─
 ### 檔案結構
 
 ```
-app.py               Flask：API 端點 + 本機網頁路由，序列埠協定處理
-commands.py          韌體指令表（按鈕、逾時、Home all 順序，依 CART 分 5 種車）——PC 與本機網頁都從 /api/commands 讀它
-templates/index.html 本機網頁（英文介面）
+app.py               Flask：API 端點 + 唯讀本機網頁路由，序列埠協定處理
+commands.py          韌體指令表（按鈕、逾時、Home all 順序，依 CART 分 5 種車）——PC 控制中心從 /api/commands 讀它
+templates/index.html 唯讀本機網頁（英文介面）：狀態 + 最近的指令，不能送指令
 static/style.css     樣式（PC 控制中心樣式的複本，兩邊外觀一致）
-static/app.js        本機網頁的前端邏輯
+static/app.js        本機網頁的前端邏輯（只讀 /api/status、/api/log）
 tests/               pytest，用假的序列埠模擬韌體
 docker-compose.yml   arduino-controller + 選用的 beszel-agent
 .github/workflows/   CI：跑測試、build arm64/amd64 image 推到 GHCR
@@ -251,7 +251,7 @@ Pi 端的 `send_command()` 是照這份協定實作的，網頁/PC 控制端不�
 
 所有 `/api/` 回應都是 JSON，且都含 `pi_id` 欄位。
 
-> `GET /` 是本機網頁（HTML），不是 API。它用的也是下面這些端點。
+> `GET /` 是唯讀的本機網頁（HTML），不是 API。它只讀 `/api/status` 和 `/api/log`。
 
 ### `GET /api/health`
 
@@ -264,7 +264,7 @@ Pi 端的 `send_command()` 是照這份協定實作的，網頁/PC 控制端不�
 
 ### `GET /api/commands`
 
-韌體指令表（`commands.py`），PC 控制中心與本機網頁都用它產生按鈕，**改韌體指令只要改 `commands.py`**。
+韌體指令表（`commands.py`），PC 控制中心用它產生按鈕，**改韌體指令只要改 `commands.py`**。
 每個指令的 `timeout` 都已填好：沒特別指定的（校正、歸位、移動）就是 `COMMAND_TIMEOUT`。
 內容依 `CART` 而定（5 種車各一份）。`move` 是絕對移動（PC 的「Home & park」也用它）、`move_by` 是相對移動；
 有 `min` / `max` 的是韌體文件寫的範圍，網頁會擋掉超出的值。
@@ -329,7 +329,7 @@ Arduino 有問題時多帶一個 `arduino_error`，直接告訴你是哪一種�
 |---|---|
 | `SERIAL_DISCONNECTED` | 序列埠開不起來——USB 沒接，或 `SERIAL_PORT` 設錯 |
 | `TIMEOUT_NO_TERMINAL` | 埠開得起來，指令也送出去了，但等到 `COMMAND_TIMEOUT` 秒都沒收到 `OK`/`ERROR`——韌體沒燒錄、`BAUD_RATE` 不符，或這個指令真的需要更長時間 |
-| `DESYNC_RECOVERY_TIMEOUT` | 上一個指令逾時造成錯位，嘗試重新對齊時又逾時了——通常代表 Arduino 已經沒在回應 |
+| `DESYNC_RECOVERY_TIMEOUT` | 上一個**移動等指令**逾時造成錯位，嘗試重新對齊時又逾時了——通常代表 Arduino 已經沒在回應。`?` 沒回答不會造成錯位（見[回應是 `TIMEOUT_NO_TERMINAL`](#回應是-timeout_no_terminal)） |
 | `ERROR: ...` | 讀寫過程出錯，通常是 USB 中途被拔掉 |
 
 > **這個端點會真的送一次 `?`（查詢天車名稱），而不是只檢查序列埠開得起來。**
@@ -409,7 +409,7 @@ Content-Type: application/json
 
 ### `GET /api/log`
 
-這台 Pi 最近 50 個指令的紀錄，**最新在上**，不論是本機網頁、PC 控制中心還是 ACQUA 送的都算
+這台 Pi 最近 50 個指令的紀錄，**最新在上**，不論是 PC 控制中心、ACQUA 還是腳本送的都算
 （按 Test 的 `/api/ping` 會記；`/api/status` 每幾秒自動送的 `?` 不記）。紀錄存在記憶體裡：容器重啟就清空。
 正在跑的指令也在裡面，`lines` 是到目前為止收到的行，所以可以邊跑邊看 Arduino 回了什麼。
 
@@ -644,9 +644,13 @@ sudo screen /dev/ttyUSB0 115200
 對照 `SERIAL_DISCONNECTED`（埠根本開不起來，多半是 USB 沒接或 `SERIAL_PORT` 設錯），
 這兩個錯誤指向完全不同的地方，不要搞混。
 
-出現一次 `TIMEOUT_NO_TERMINAL` 之後，下一次請求會先花時間嘗試讀掉那個遲到的
-`OK`/`ERROR`（desync 恢復）；如果那次也逾時，就會回報 `DESYNC_RECOVERY_TIMEOUT`，
+一般指令（例如移動）出現一次 `TIMEOUT_NO_TERMINAL` 之後，下一次請求會先花時間嘗試讀掉那個遲到的
+`OK`/`ERROR`（desync 恢復，因為機構可能還在動）；如果那次也逾時，就會回報 `DESYNC_RECOVERY_TIMEOUT`，
 代表 Arduino 這段時間內完全沒有再回應過。
+
+`?`（狀態檢查、Test）沒收到回答則**不會**進入 desync：`?` 不會動到機構，沒有值得等的結果，
+遲到的回答在下一個指令前清掉，下次照常再問 `?`。所以 Arduino 開機時剛好沒回答的那一次 `?`，
+不會讓這台 Pi 從此一直顯示 No Arduino；Arduino 一回話，下一次狀態檢查或 Test 就恢復。
 
 ### PC 連不到這台 Pi
 

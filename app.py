@@ -2,7 +2,7 @@
 Raspberry Pi 端 - 接收 PC 指令並控制 Arduino
 
 主要作為 Arduino 控制端點：等待來自 PC 控制中心的 API 請求，再把指令轉發給 Arduino。
-另外在 / 提供一個本機網頁（templates/index.html），方便單獨檢查或操作這一台 Pi。
+另外在 / 提供一個唯讀的本機網頁（templates/index.html）：這台 Pi 的 Arduino 狀態與最近的指令，不能送指令。
 
 Arduino 韌體協定:
   - 每個指令的回應是多行純文字,最後一行是結果:`OK` = 完成,`ERROR` = 失敗或有問題。
@@ -58,7 +58,7 @@ PROBE = '?'
 PROBE_TIMEOUT = 3.0
 MAX_COMMAND_LENGTH = 64
 # 指令紀錄（GET /api/log）保留最近幾筆。PC 控制中心的指令區就是讀這裡，
-# 所以不論從哪裡送（PC、本機網頁、ACQUA），重新整理後都還看得到。
+# 所以不論從哪裡送（PC 控制中心、ACQUA、腳本），重新整理後都還看得到。
 LOG_SIZE = 50
 # 附在靜態檔網址後面：更新後瀏覽器一定拿新的 JS/CSS，不會用舊快取呼叫改過的 API
 ASSET_VERSION = str(int(time.time()))
@@ -111,7 +111,7 @@ def _arduino_restarted():
     global _arduino_restarts
     _arduino_restarts += 1
 
-# 正在執行的指令（不論來自 PC 或本機網頁）。同一時間只允許一個：
+# 正在執行的指令（不論來自 PC 控制中心、ACQUA 或腳本）。同一時間只允許一個：
 #   - 第二個指令立刻回 409，而不是在序列埠鎖上排隊到逾時
 #   - /api/status 看到有指令在跑就直接回 busy，不去搶序列埠（否則會等到逾時，被 PC 誤判離線）
 _job_lock = threading.Lock()
@@ -292,8 +292,9 @@ def send_command(cmd, timeout=None, reply_is_enough=False, lines=None):
                   "ERROR" 代表指令沒做成，連線本身仍是好的，所以 ok 仍是 True。
 
     reply_is_enough (the `?` probe only): any answer proves the Arduino is alive. If it never
-    ends with a result line, return ok with terminal None instead of a timeout + desync: no late
-    result is on its way, and waiting for one would block every later command.
+    ends with a result line, return ok with terminal None; with no answer at all, a timeout.
+    Never a desync: `?` moves nothing, so a late answer is just flushed before the next command,
+    and waiting for one would block every later command (and every later `?`) for good.
     lines: filled as the answer arrives (see _read_until_terminal).
     """
     global ser, _desynced, _flush_before_next
@@ -329,9 +330,14 @@ def send_command(cmd, timeout=None, reply_is_enough=False, lines=None):
             return False, f"ERROR: {e}"
 
         if not reached:
-            if reply_is_enough and lines:
+            if reply_is_enough:
+                # `?` moves nothing, so no result is worth waiting for: drop whatever arrives late
+                # and ask again next time. Waiting for it instead (desync) locked the Pi out for good
+                # when the Arduino never answered (e.g. a `?` sent while it was still booting).
                 _flush_before_next = True
-                return True, {"lines": lines, "terminal": None}
+                if lines:
+                    return True, {"lines": lines, "terminal": None}
+                return False, "TIMEOUT_NO_TERMINAL"
             _desynced = True
             return False, "TIMEOUT_NO_TERMINAL"
 
@@ -391,7 +397,7 @@ def busy_response(job):
 
 @app.route('/')
 def index():
-    """單台 Pi 的本機網頁（英文介面、風格同 PC 控制中心）。日常操作請用 PC 控制中心。"""
+    """單台 Pi 的唯讀網頁（英文介面、風格同 PC 控制中心）：狀態與最近的指令。要動機構請用 PC 控制中心。"""
     return render_template('index.html', pi_id=PI_ID, cart_label=commands.CARTS[CART]['label'],
                            serial_port=PORT, baud_rate=BAUD_RATE,
                            command_timeout=COMMAND_TIMEOUT, app_version=APP_VERSION,
@@ -408,7 +414,7 @@ def health():
 
 @app.route('/api/commands', methods=['GET'])
 def command_catalog():
-    """韌體指令表，PC 控制中心與本機網頁都用它產生按鈕（見 commands.py）。"""
+    """韌體指令表，PC 控制中心用它產生按鈕（見 commands.py）。"""
     return ok(**commands.catalog(CART, COMMAND_TIMEOUT))
 
 

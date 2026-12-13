@@ -4,6 +4,7 @@ Tests for the Pi API with a fake serial port standing in for the Arduino firmwar
 Run:  pip install -r requirements.txt pytest && python -m pytest
 """
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -345,6 +346,32 @@ def test_silent_probe_is_disconnected(client, monkeypatch):
     assert body['arduino_error'] == 'TIMEOUT_NO_TERMINAL'
 
 
+def test_a_silent_probe_does_not_lock_the_pi_out(client, monkeypatch):
+    """
+    pi-01, after its Arduino restarted: one `?` got no answer at all. The Pi must ask again next
+    time (and be connected once the Arduino answers), not wait forever for a late result that no
+    `?` ever sends (DESYNC_RECOVERY_TIMEOUT on every status poll and every Test).
+    """
+    monkeypatch.setattr(pi, 'PROBE_TIMEOUT', 0.05)
+    fake = use_serial(monkeypatch, FakeSerial({'?': []}))
+    assert client.get('/api/status').get_json()['arduino_status'] == 'disconnected'
+    assert not pi._desynced
+
+    fake.script['?'] = ['Camera Lift Rig', 'OK']       # the Arduino is up now
+    body = client.get('/api/status').get_json()
+    assert (body['arduino_status'], body['rig_name']) == ('connected', 'Camera Lift Rig')
+    assert fake.written == ['?', '?']
+    assert client.post('/api/ping').status_code == 200
+
+
+def test_a_late_answer_to_a_silent_probe_is_not_read_as_the_next_answer(client, monkeypatch):
+    monkeypatch.setattr(pi, 'PROBE_TIMEOUT', 0.05)
+    fake = use_serial(monkeypatch, FakeSerial({'?': [], 'SXP': ['12', 'OK']}))
+    client.get('/api/status')
+    fake.buffer.extend(['Camera Lift Rig', 'OK'])     # the `?` answer arrives after all, too late
+    assert client.post('/api/command', json={'command': 'SXP'}).get_json()['arduino_response'] == ['12', 'OK']
+
+
 def test_a_normal_command_without_ok_still_times_out(client, monkeypatch):
     # Only the probe may end without a result line: a move that never answers OK is a real timeout
     use_serial(monkeypatch, FakeSerial({'SXMA,5': ['moving']}))
@@ -421,3 +448,24 @@ def test_compose_file_is_valid_yaml_with_string_environment():
     env = compose['services']['arduino-controller']['environment']
     assert all(isinstance(e, str) and '=' in e for e in env), env
     assert any(e.startswith('CART=${CART:?') for e in env)
+
+
+# ----- the local page is read only -----
+
+def test_the_local_page_shows_this_pi_and_sends_nothing(client, monkeypatch):
+    """Only the control center moves the rig: the Pi's own page shows status and the log, no controls."""
+    fake = use_serial(monkeypatch, FakeSerial())
+    page = client.get('/')
+    assert page.status_code == 200
+    html = page.get_data(as_text=True)
+    assert pi.PI_ID in html and 'Recent commands' in html and 'Read only' in html
+    assert '<input' not in html and 'data-action="cmd"' not in html and 'Ping Arduino' not in html
+    assert fake.written == []
+
+
+def test_the_local_page_script_only_reads():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = open(os.path.join(root, 'static', 'app.js'), encoding='utf-8').read()
+    assert "'POST'" not in script and 'method' not in script
+    assert '/api/command' not in script and '/api/ping' not in script
+    assert set(re.findall(r"api\('(/api/[a-z]+)'", script)) == {'/api/status', '/api/log'}

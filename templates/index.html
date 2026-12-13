@@ -13,6 +13,8 @@
   .kv b { font-weight:600; font-variant-numeric:tabular-nums; text-align:right; word-break:break-all; }
   .kv code { font-family:Consolas,"Cascadia Mono",monospace; font-size:12px; }
   .note { font-size:11px; color:var(--faint); line-height:1.6; margin:10px 0 0; }
+  #detail .note { margin:0 0 10px; }
+  #detail .hist { flex:1; height:auto; min-height:0; margin-top:0; }
 </style>
 </head>
 <body>
@@ -46,31 +48,24 @@
       <div class="kv"><span>App version</span><b><code>{{ app_version }}</code></b></div>
 
       <p class="note">
-        This page talks to this Pi only. For everyday use, open the Motion Control Center on the PC —
-        it manages every Pi and prevents two commands from running on the same Pi at once.
+        Read only: this page sends no command. To move the rig, use the Devices page of the
+        Motion Control Center on the PC.
       </p>
 
       <div class="grow"></div>
       <div class="foot">
-        <button id="btn-refresh" data-action="refresh">Refresh status</button>
-        <button id="btn-ping" data-action="ping">Ping Arduino</button>
+        <button id="btn-refresh" data-action="refresh">Refresh</button>
       </div>
     </div>
 
-    <!-- Controls -->
+    <!-- Recent commands (GET /api/log), read only -->
     <div class="panel" id="detail">
-      <h2>Controls</h2>
-      <div class="grow"><div class="groups" id="groups"></div></div>
-      <div class="custom">
-        <input type="text" id="custom" placeholder="Custom command" maxlength="64" data-enter="custom-send">
-        <button class="cmd" id="custom-send" data-action="custom">Send</button>
-      </div>
-      <div class="hist" id="hist"></div>
+      <h2>Recent commands</h2>
+      <p class="note">The last 50 commands sent to this Pi, from anywhere, with the Arduino's answers.</p>
+      <div class="hist" id="hist"><div class="empty">Loading…</div></div>
     </div>
   </div>
 </div>
-
-<div id="toasts"></div>
 
 <script src="{{ url_for('static', filename='app.js') }}?v={{ v }}"></script>
 </body>
